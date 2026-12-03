@@ -95,11 +95,12 @@ func CreateLAT() Telescope {
 // of an entire `Interval`-length observing run.
 func (o ObservingCampaign) ObserveLightcurvesAt(lightcurves []Lightcurve, t time.Time) []LightcurveDatapoint {
 	object_order := rand.Perm(len(lightcurves))
+	day := t.UTC().YearDay()
 
 	current_observation := 0
 	results := make([]LightcurveDatapoint, len(lightcurves)*len(o.Telescope.Modules)*2)
 
-	for _, module := range o.Telescope.Modules {
+	for moduleIndex, module := range o.Telescope.Modules {
 		for observed_order, object_index := range object_order {
 			l := lightcurves[object_index]
 
@@ -109,10 +110,19 @@ func (o ObservingCampaign) ObserveLightcurvesAt(lightcurves []Lightcurve, t time
 			this_time := t.Add(observation_time_elapsed).Add(this_jitter)
 
 			obs := l.GenerateDataPoint(this_time, module)
-			results[current_observation] = obs[0]
-			results[current_observation+1] = obs[1]
-
-			current_observation += 2
+			for band, measurement := range obs {
+				// Rotate the sample flags across sources, channels, and observing days.
+				channel := moduleIndex*len(obs) + band
+				switch (channel + object_index + day) % 8 {
+				case 0:
+					measurement.Flags = 1
+				case 1:
+					measurement.Flags = 1
+					measurement.FlagOverrides = 1
+				}
+				results[current_observation] = measurement
+				current_observation++
+			}
 		}
 	}
 

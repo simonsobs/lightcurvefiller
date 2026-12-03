@@ -2,6 +2,7 @@ package lightcurvefiller
 
 import (
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path"
@@ -16,6 +17,39 @@ type ParquetConfiguration struct {
 	enable    bool
 	base_path string
 	compress  bool
+}
+
+// ValidateParquetMasks requires a uint32 value for both masks on every row.
+func ValidateParquetMasks(file *parquet.File) error {
+	for _, name := range []string{"flags", "flag_overrides"} {
+		column := file.Root().Column(name)
+		if column == nil || !column.Leaf() || column.Repeated() || !parquet.EqualTypes(column.Type(), parquet.Uint(32).Type()) {
+			return fmt.Errorf("%s must be a uint32 column", name)
+		}
+		if column.Required() {
+			continue
+		}
+
+		// Arrow writers can mark a populated column optional. Page definition
+		// levels distinguish an actual null even when the file omits statistics.
+		pages := column.Pages()
+		defer pages.Close()
+		for {
+			page, err := pages.ReadPage()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			nulls := page.NumNulls()
+			parquet.Release(page)
+			if nulls > 0 {
+				return fmt.Errorf("%s contains a null", name)
+			}
+		}
+	}
+	return nil
 }
 
 // Read a parquet file. This wrapper is needed to support `any` values in the
@@ -34,7 +68,7 @@ func ReadParquetFile[T any](filename string) ([]T, error) {
 
 	defer f.Close()
 
-	info, err := os.Stat(filename)
+	info, err := f.Stat()
 
 	if err != nil {
 		return nil, err
@@ -47,17 +81,22 @@ func ReadParquetFile[T any](filename string) ([]T, error) {
 		return nil, err
 	}
 
-	target_schema := parquet.SchemaOf(new(T))
-	available_in_file := make(map[string]parquet.Node)
-
-	for _, field := range parquet_file.Schema().Fields() {
-		available_in_file[field.Name()] = field
+	switch any(*new(T)).(type) {
+	case LightcurveDatapoint, Cutout:
+		if err := ValidateParquetMasks(parquet_file); err != nil {
+			return nil, err
+		}
 	}
-
+	if reflect.TypeFor[T]() == reflect.TypeFor[Cutout]() {
+		// Decode the nested pixel arrays using the Go struct's list schema.
+		return parquet.Read[T](f, info.Size())
+	}
+	target_schema := parquet.SchemaOf(new(T))
 	fields := parquet.Group{}
 	for _, field := range target_schema.Fields() {
-		if node, ok := available_in_file[field.Name()]; ok {
-			fields[field.Name()] = node
+		column := parquet_file.Root().Column(field.Name())
+		if column != nil {
+			fields[field.Name()] = column
 		}
 	}
 
@@ -94,7 +133,7 @@ func ReadLightcurveFromParquet(filename string) []LightcurveDatapoint {
 	rows, err := ReadParquetFile[LightcurveDatapoint](filename)
 
 	if err != nil {
-		log.Fatalln("Unable to read paruqet file at", filename, err)
+		log.Fatalln("Unable to read parquet file at", filename, err)
 	}
 
 	for index, row := range rows {
@@ -108,10 +147,10 @@ func ReadLightcurveFromParquet(filename string) []LightcurveDatapoint {
 func ReadCutoutFromParquet(filename string) []Cutout {
 	log.Printf("Reading parquet file at %s to extract cutouts", filename)
 
-	rows, err := parquet.ReadFile[Cutout](filename)
+	rows, err := ReadParquetFile[Cutout](filename)
 
 	if err != nil {
-		log.Fatalln("Unable to read paruqet file at", filename, err)
+		log.Fatalln("Unable to read parquet file at", filename, err)
 	}
 
 	return rows

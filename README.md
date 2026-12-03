@@ -5,6 +5,12 @@ This is a data simulation tool designed to produce fake lightcurves with
 a similar sampling strategy to the real SO pipeline. The lightcurve data is
 then uploaded to the `lightgest` server.
 
+The default simulation includes active, overridden, and clear observations.
+For each source, one in every eight consecutive module and frequency samples
+sets bit 0, and the next sample sets and overrides that bit. The selection
+rotates by source and observing day. A simulated cutout carries the same masks
+as its measurement.
+
 Requirements
 ------------
 
@@ -126,3 +132,8 @@ using this tool. The `cmd/reader/main.go` has the tooling to do this:
 go build cmd/reader/main.go
 ./main -lightcurve flux_measurements.parquet -source sources.parquet -instruments -cutout cutouts.parquet
 ```
+
+Flux and cutout files must contain `flags` and `flag_overrides` as unsigned
+32-bit integer columns with a value on every row. Use zero for a clear mask.
+Each override bit clears the corresponding flag for that row when determining
+whether it is flagged.
