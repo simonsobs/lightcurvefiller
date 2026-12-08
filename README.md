@@ -133,7 +133,7 @@ go build cmd/reader/main.go
 ./main -lightcurve flux_measurements.parquet -source sources.parquet -instruments -cutout cutouts.parquet
 ```
 
-Flux and cutout files must contain `flags` and `flag_overrides` as unsigned
-32-bit integer columns with a value on every row. Use zero for a clear mask.
+Flux and cutout files store `flags` and `flag_overrides` as unsigned
+32-bit integer columns. Use zero for a clear mask.
 Each override bit clears the corresponding flag for that row when determining
 whether it is flagged.
