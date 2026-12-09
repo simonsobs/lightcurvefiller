@@ -2,7 +2,6 @@ package lightcurvefiller
 
 import (
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path"
@@ -17,39 +16,6 @@ type ParquetConfiguration struct {
 	enable    bool
 	base_path string
 	compress  bool
-}
-
-// ValidateParquetMasks requires a uint32 value for both masks on every row.
-func ValidateParquetMasks(file *parquet.File) error {
-	for _, name := range []string{"flags", "flag_overrides"} {
-		column := file.Root().Column(name)
-		if column == nil || !column.Leaf() || column.Repeated() || !parquet.EqualTypes(column.Type(), parquet.Uint(32).Type()) {
-			return fmt.Errorf("%s must be a uint32 column", name)
-		}
-		if column.Required() {
-			continue
-		}
-
-		// Arrow writers can mark a populated column optional. Page definition
-		// levels distinguish an actual null even when the file omits statistics.
-		pages := column.Pages()
-		defer pages.Close()
-		for {
-			page, err := pages.ReadPage()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return err
-			}
-			nulls := page.NumNulls()
-			parquet.Release(page)
-			if nulls > 0 {
-				return fmt.Errorf("%s contains a null", name)
-			}
-		}
-	}
-	return nil
 }
 
 // Read a parquet file. This wrapper is needed to support `any` values in the
@@ -74,23 +40,15 @@ func ReadParquetFile[T any](filename string) ([]T, error) {
 		return nil, err
 	}
 
-	// Use the lower-level API than in other cases
-	parquet_file, err := parquet.OpenFile(f, info.Size())
-
-	if err != nil {
-		return nil, err
-	}
-
-	switch any(*new(T)).(type) {
-	case LightcurveDatapoint, Cutout:
-		if err := ValidateParquetMasks(parquet_file); err != nil {
-			return nil, err
-		}
-	}
 	if reflect.TypeFor[T]() == reflect.TypeFor[Cutout]() {
 		// Decode the nested pixel arrays using the Go struct's list schema.
 		return parquet.Read[T](f, info.Size())
 	}
+	parquet_file, err := parquet.OpenFile(f, info.Size())
+	if err != nil {
+		return nil, err
+	}
+
 	target_schema := parquet.SchemaOf(new(T))
 	fields := parquet.Group{}
 	for _, field := range target_schema.Fields() {

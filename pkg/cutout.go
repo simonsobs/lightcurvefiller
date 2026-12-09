@@ -28,6 +28,7 @@ type Cutout struct {
 	SourceID      uuid.UUID   `json:"source_id" parquet:"source_id"`
 	Flags         uint32      `json:"flags" parquet:"flags"`
 	FlagOverrides uint32      `json:"flag_overrides" parquet:"flag_overrides"`
+	Assignment    int64       `json:"assignment" parquet:"assignment"`
 }
 
 // Generate sample beams for the LAT
@@ -77,5 +78,6 @@ func (c CutoutConfiguration) GenerateCutout(measurement LightcurveDatapoint) Cut
 		SourceID:      measurement.SourceID,
 		Flags:         measurement.Flags,
 		FlagOverrides: measurement.FlagOverrides,
+		Assignment:    measurement.Assignment,
 	}
 }

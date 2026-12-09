@@ -77,6 +77,7 @@ type LightcurveDatapoint struct {
 	FluxErr        float64   `json:"flux_err" parquet:"flux_err"`
 	Flags          uint32    `json:"flags" parquet:"flags"`
 	FlagOverrides  uint32    `json:"flag_overrides" parquet:"flag_overrides"`
+	Assignment     int64     `json:"assignment" parquet:"assignment"`
 	Extra          any       `json:"extra" parquet:"extra"`
 }
 
