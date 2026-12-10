@@ -191,17 +191,23 @@ depth-one map records with LightGest.
 ```shell
 go build -o lightcurvefiller-reader ./cmd/reader
 ./lightcurvefiller-reader -download-socat ./socat.sqlite
-./lightcurvefiller-reader -map-manifest ./depth-one-maps.json
+./lightcurvefiller-reader -map-manifest ./depth-one-maps.json -map-coverage ./sky-coverage.json
 ```
 
 Configure the LightServe URL and read token using `READER_HOST`,
 `READER_USE_BEARER`, and `READER_BEARER_TOKEN`. Configure the LightGest URL
 and write token using `LIGHTSERVE_HOST`, `LIGHTSERVE_USE_BEARER`, and
-`LIGHTSERVE_BEARER_TOKEN`. Set `READER_ALLOW_SELF_SIGNED=no` to verify
-the LightServe TLS certificate with your system trust store.
+`LIGHTSERVE_BEARER_TOKEN`. The reader also uses the LightServe credentials
+to check conflicting source uploads. Set `READER_ALLOW_SELF_SIGNED=no` to
+verify the LightServe TLS certificate with your system trust store.
 
 The manifest is a JSON array of LightcurveDB `DepthOneMap` records with
 explicit `map_id` values and RFC 3339 observation times. When a UUID already
 exists, LightServe confirms its name, tube slot, frequency, and observation
 interval before the reader reuses it. Existing paths on the server are
 preserved.
+
+The optional `-map-coverage` file is a JSON array of `SkyCoverage` records with
+`map_id`, `x` (0–35), and `y` (0–17). The reader registers maps first, then adds
+their tiles for position-based lookup. It verifies existing tiles by their full
+key when rerunning the upload.

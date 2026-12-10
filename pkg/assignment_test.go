@@ -78,6 +78,51 @@ func TestSourceBatchRetriesMissingIdentities(t *testing.T) {
 	}
 }
 
+func TestSourceBatchChecksConflictsWithReadCredentials(t *testing.T) {
+	known, fresh := uuid.New(), uuid.New()
+	var batches [][]SourceUpload
+	write := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/sources/batch" || r.Header.Get("Authorization") != "Bearer catalog-write" {
+			t.Errorf("unexpected source write: %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected source write", http.StatusForbidden)
+			return
+		}
+		var batch []SourceUpload
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			t.Error(err)
+		}
+		batches = append(batches, batch)
+		if len(batches) == 1 {
+			w.WriteHeader(http.StatusConflict)
+		}
+	}))
+	defer write.Close()
+
+	read := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer catalog-read" {
+			t.Errorf("unexpected source lookup: %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected source lookup", http.StatusForbidden)
+			return
+		}
+		switch r.URL.Path {
+		case "/sources/" + known.String():
+			json.NewEncoder(w).Encode(SourceUpload{SourceID: known})
+		case "/sources/" + fresh.String():
+			http.NotFound(w, r)
+		default:
+			t.Errorf("unexpected source endpoint: %s", r.URL.Path)
+		}
+	}))
+	defer read.Close()
+
+	writer := LightServeConfiguration{host: write.URL + "/", use_bearer: true, bearer: "catalog-write", batch_size: 3}
+	reader := ReaderConfiguration{host: read.URL + "/", use_bearer: true, bearer: "catalog-read"}
+	writer.UploadSourcesWithReader([]SourceUpload{{SourceID: known}, {SourceID: fresh}}, reader)
+	if len(batches) != 2 || len(batches[1]) != 1 || batches[1][0].SourceID != fresh {
+		t.Fatalf("expected retry to contain only the missing source, got %+v", batches)
+	}
+}
+
 func TestSourcesForUploadKeepsCatalogMetadata(t *testing.T) {
 	named, inferred := uuid.New(), uuid.New()
 	now := time.Now()

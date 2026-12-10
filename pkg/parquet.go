@@ -78,6 +78,10 @@ func ReadParquetFile[T any](filename string) ([]T, error) {
 	for _, field := range target_schema.Fields() {
 		column := parquet_file.Root().Column(field.Name())
 		if column != nil {
+			if field.Name() == "frequency" && reflect.TypeFor[T]() == reflect.TypeFor[LightcurveDatapoint]() &&
+				column.Type().Kind() != parquet.Int32 && column.Type().Kind() != parquet.Int64 {
+				return nil, fmt.Errorf("frequency column must contain integer GHz values, found %s", column.Type())
+			}
 			var node parquet.Node = column
 			if (field.Name() == "source_id" || field.Name() == "measurement_id" || field.Name() == "map_id") &&
 				column.Type().Kind() == parquet.ByteArray {

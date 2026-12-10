@@ -170,8 +170,16 @@ func SourcesForUpload(sources []SourceUpload, data []LightcurveDatapoint) []Sour
 
 // UploadSources creates sources in batches and reuses previously uploaded UUIDs.
 func (c LightServeConfiguration) UploadSources(sources []SourceUpload) {
-	url := fmt.Sprintf("%s/sources/batch", c.host)
+	c.UploadSourcesWithReader(sources, ReaderConfiguration{})
+}
+
+// UploadSourcesWithReader uses the egress API to check source conflicts when configured.
+func (c LightServeConfiguration) UploadSourcesWithReader(sources []SourceUpload, reader ReaderConfiguration) {
+	writeHost := strings.TrimRight(c.host, "/")
+	readHost := strings.TrimRight(reader.host, "/")
+	url := writeHost + "/sources/batch"
 	client := c.GetClient()
+	defer client.CloseIdleConnections()
 	if c.batch_size <= 0 {
 		log.Panic("Source upload batch size must be positive")
 	}
@@ -201,21 +209,53 @@ func (c LightServeConfiguration) UploadSources(sources []SourceUpload) {
 		res.Body.Close()
 		if res.StatusCode == http.StatusConflict {
 			// Successive maps may contain both known and new source UUIDs.
-			known, err := client.Get(c.host + "/sources/")
-			if err != nil {
-				log.Panic(err)
-			}
-			var registered []SourceUpload
-			decoder := json.NewDecoder(known.Body)
-			decoder.UseNumber()
-			err = decoder.Decode(&registered)
-			known.Body.Close()
-			if known.StatusCode != http.StatusOK || err != nil {
-				log.Panicf("listing catalog sources: %s (%v)", known.Status, err)
-			}
-			records := make(map[uuid.UUID]SourceUpload, len(registered))
-			for _, source := range registered {
-				records[source.SourceID] = source
+			records := make(map[uuid.UUID]SourceUpload)
+			if readHost == "" {
+				known, err := client.Get(writeHost + "/sources/")
+				if err != nil {
+					log.Panic(err)
+				}
+				var registered []SourceUpload
+				decoder := json.NewDecoder(known.Body)
+				decoder.UseNumber()
+				err = decoder.Decode(&registered)
+				known.Body.Close()
+				if known.StatusCode != http.StatusOK || err != nil {
+					log.Panicf("listing catalog sources: %s (%v)", known.Status, err)
+				}
+				for _, source := range registered {
+					records[source.SourceID] = source
+				}
+			} else {
+				readClient := reader.GetClient()
+				for _, source := range batch {
+					known, err := readClient.Get(readHost + "/sources/" + source.SourceID.String())
+					if err != nil {
+						log.Panicf("checking existing source %s: %v", source.SourceID, err)
+					}
+					if known.StatusCode == http.StatusNotFound {
+						known.Body.Close()
+						continue
+					}
+					if known.StatusCode != http.StatusOK {
+						err := HTTPStatusError(known)
+						known.Body.Close()
+						log.Panicf("checking existing source %s: %v", source.SourceID, err)
+					}
+					var stored SourceUpload
+					decoder := json.NewDecoder(known.Body)
+					decoder.UseNumber()
+					err = decoder.Decode(&stored)
+					known.Body.Close()
+					if err != nil {
+						log.Panicf("decoding existing source %s: %v", source.SourceID, err)
+					}
+					if stored.SourceID != source.SourceID {
+						log.Panicf("remote source identity differs for %s", source.SourceID)
+					}
+					records[stored.SourceID] = stored
+				}
+				readClient.CloseIdleConnections()
 			}
 			var missing []SourceUpload
 			for _, source := range batch {
@@ -233,7 +273,7 @@ func (c LightServeConfiguration) UploadSources(sources []SourceUpload) {
 				}
 			}
 			if len(missing) < len(batch) {
-				c.UploadSources(missing)
+				c.UploadSourcesWithReader(missing, reader)
 				continue
 			}
 		}

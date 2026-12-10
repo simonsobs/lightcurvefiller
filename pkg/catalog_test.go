@@ -87,6 +87,66 @@ func TestUploadMapManifestChecksConflictsWithReadCredentials(t *testing.T) {
 	}
 }
 
+func TestUploadMapCoverageChecksConflictsWithReadCredentials(t *testing.T) {
+	mapID := uuid.NewString()
+	tile := `{"map_id":"` + mapID + `","x":0,"y":17}`
+	filename := filepath.Join(t.TempDir(), "coverage.json")
+	if err := os.WriteFile(filename, []byte("["+tile+"]"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var writes int
+	write := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/maps/sky-coverage/" || r.Header.Get("Authorization") != "Bearer catalog-write" {
+			t.Errorf("unexpected tile registration: %s %s", r.Method, r.URL.Path)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != tile {
+			t.Errorf("incorrect tile registration: %s, %v", body, err)
+		}
+		writes++
+		if writes > 1 {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		io.WriteString(w, tile)
+	}))
+	defer write.Close()
+
+	stored := tile
+	read := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/maps/sky-coverage/"+mapID+"/0/17" || r.Header.Get("Authorization") != "Bearer catalog-read" {
+			t.Errorf("unexpected tile lookup: %s %s", r.Method, r.URL.Path)
+		}
+		io.WriteString(w, stored)
+	}))
+	defer read.Close()
+
+	writer := LightServeConfiguration{host: write.URL, use_bearer: true, bearer: "catalog-write"}
+	reader := ReaderConfiguration{host: read.URL, use_bearer: true, bearer: "catalog-read"}
+	for range 2 {
+		if err := writer.UploadMapCoverage(filename, reader); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored = `{"map_id":"` + mapID + `","x":1,"y":17}`
+	if err := writer.UploadMapCoverage(filename, reader); err == nil || !strings.Contains(err.Error(), "identity differs") {
+		t.Fatalf("mismatched tile was accepted: %v", err)
+	}
+}
+
+func TestReadLightcurveRejectsFloatingPointFrequency(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "flux.parquet")
+	rows := []struct {
+		Frequency float64 `parquet:"frequency"`
+	}{{90}}
+	if err := parquet.WriteFile(filename, rows); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadParquetFile[LightcurveDatapoint](filename); err == nil || !strings.Contains(err.Error(), "frequency column must contain integer GHz values") {
+		t.Fatalf("expected a frequency schema error, got %v", err)
+	}
+}
+
 func TestResumingParquetPreservesMapProvenanceOnUpload(t *testing.T) {
 	mapID := uuid.NewString()
 	filename := filepath.Join(t.TempDir(), "flux.parquet")

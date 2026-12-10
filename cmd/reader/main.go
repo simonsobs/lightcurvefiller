@@ -18,6 +18,7 @@ func main() {
 	resume := flag.Bool("resume", false, "Resume uploading the same observation files using their existing IDs")
 	socatDestination := flag.String("download-socat", "", "Download the remote SOCat SQLite catalog to this file")
 	mapManifest := flag.String("map-manifest", "", "Register the depth-one maps in this JSON file")
+	mapCoverage := flag.String("map-coverage", "", "Register the sky coverage tiles in this JSON file after the map manifest")
 	flag.Parse()
 
 	upload := *lightcurveFile != "" || *cutoutFile != "" || *sourceFile != ""
@@ -27,7 +28,8 @@ func main() {
 			modes++
 		}
 	}
-	if modes != 1 || flag.NArg() != 0 || (!upload && (*createInstruments || *resume)) {
+	if modes != 1 || flag.NArg() != 0 || (!upload && (*createInstruments || *resume)) ||
+		(*mapCoverage != "" && *mapManifest == "") {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -39,13 +41,18 @@ func main() {
 		return
 	}
 	config := lc.ReadLightserveConfigFromEnvironment()
+	reader := lc.ReadReaderConfigurationFromEnvironment()
 	if *mapManifest != "" {
-		if err := config.UploadMapManifest(*mapManifest, lc.ReadReaderConfigurationFromEnvironment()); err != nil {
+		if err := config.UploadMapManifest(*mapManifest, reader); err != nil {
 			log.Fatal(err)
+		}
+		if *mapCoverage != "" {
+			if err := config.UploadMapCoverage(*mapCoverage, reader); err != nil {
+				log.Fatal(err)
+			}
 		}
 		return
 	}
-	config.Print()
 
 	var sources []lc.SourceUpload
 	var measurements []lc.LightcurveDatapoint
@@ -87,6 +94,6 @@ func main() {
 			log.Println(err)
 		}
 	}
-	config.UploadSources(lc.SourcesForUpload(sources, measurements))
+	config.UploadSourcesWithReader(lc.SourcesForUpload(sources, measurements), reader)
 	config.UploadObservationBatches(measurements, cutouts, *resume)
 }

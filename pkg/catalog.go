@@ -131,6 +131,78 @@ func (c LightServeConfiguration) UploadMapManifest(filename string, reader Reade
 	return nil
 }
 
+// UploadMapCoverage registers 10-degree sky tiles for maps already uploaded to LightGest.
+func (c LightServeConfiguration) UploadMapCoverage(filename string, reader ReaderConfiguration) error {
+	contents, err := os.ReadFile(filename)
+	if err != nil {
+		return err
+	}
+	type tile struct {
+		MapID uuid.UUID `json:"map_id"`
+		X     *int      `json:"x"`
+		Y     *int      `json:"y"`
+	}
+	var records []tile
+	if err := json.Unmarshal(contents, &records); err != nil {
+		return fmt.Errorf("reading map coverage: %w", err)
+	}
+	if records == nil {
+		return fmt.Errorf("map coverage must contain an array of sky tiles")
+	}
+	for index, row := range records {
+		if row.MapID == uuid.Nil || row.X == nil || row.Y == nil ||
+			*row.X < 0 || *row.X >= 36 || *row.Y < 0 || *row.Y >= 18 {
+			return fmt.Errorf("missing or invalid sky tile in map coverage row %d", index+1)
+		}
+	}
+
+	const path = "/maps/sky-coverage/"
+	writeClient, readClient := c.GetClient(), reader.GetClient()
+	defer writeClient.CloseIdleConnections()
+	defer readClient.CloseIdleConnections()
+	collection := strings.TrimRight(c.host, "/") + path
+	readCollection := strings.TrimRight(reader.host, "/") + path
+	for _, row := range records {
+		key := fmt.Sprintf("%s/%d/%d", row.MapID, *row.X, *row.Y)
+		body, err := json.Marshal(row)
+		if err != nil {
+			return err
+		}
+		request, err := http.NewRequest(http.MethodPut, collection, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		response, err := writeClient.Do(request)
+		if err != nil {
+			return fmt.Errorf("registering sky tile %s: %w", key, err)
+		}
+		if response.StatusCode == http.StatusConflict {
+			response.Body.Close()
+			response, err = readClient.Get(readCollection + key)
+			if err != nil {
+				return fmt.Errorf("checking existing sky tile %s: %w", key, err)
+			}
+		}
+		if response.StatusCode != http.StatusOK {
+			err := HTTPStatusError(response)
+			response.Body.Close()
+			return fmt.Errorf("registering or checking sky tile %s: %w", key, err)
+		}
+
+		var stored tile
+		err = json.NewDecoder(response.Body).Decode(&stored)
+		response.Body.Close()
+		if err != nil {
+			return fmt.Errorf("decoding registered sky tile %s: %w", key, err)
+		}
+		if stored.MapID != row.MapID || stored.X == nil || stored.Y == nil ||
+			*stored.X != *row.X || *stored.Y != *row.Y {
+			return fmt.Errorf("remote sky tile identity differs for %s", key)
+		}
+	}
+	return nil
+}
+
 // HTTPStatusError reads a bounded diagnostic from an unsuccessful API response.
 func HTTPStatusError(response *http.Response) error {
 	body, err := io.ReadAll(io.LimitReader(response.Body, 8192))
