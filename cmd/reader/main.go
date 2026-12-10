@@ -41,7 +41,10 @@ func main() {
 		return
 	}
 	config := lc.ReadLightserveConfigFromEnvironment()
-	reader := lc.ReadReaderConfigurationFromEnvironment()
+	var reader lc.ReaderConfiguration
+	if *mapManifest != "" || *resume {
+		reader = lc.ReadReaderConfigurationFromEnvironment()
+	}
 	if *mapManifest != "" {
 		if err := config.UploadMapManifest(*mapManifest, reader); err != nil {
 			log.Fatal(err)
