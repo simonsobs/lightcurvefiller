@@ -79,8 +79,8 @@ func ReadParquetFile[T any](filename string) ([]T, error) {
 		column := parquet_file.Root().Column(field.Name())
 		if column != nil {
 			var node parquet.Node = column
-			if reflect.TypeFor[T]() == reflect.TypeFor[SourceUpload]() &&
-				field.Name() == "source_id" && column.Type().Kind() == parquet.ByteArray {
+			if (field.Name() == "source_id" || field.Name() == "measurement_id" || field.Name() == "map_id") &&
+				column.Type().Kind() == parquet.ByteArray {
 				node = parquet.Leaf(parquetUUIDColumn{column.Type()})
 			}
 			if (field.Optional() || column.Optional()) && node.Required() {
@@ -129,6 +129,13 @@ func ReadLightcurveFromParquet(filename string) []LightcurveDatapoint {
 	for index, row := range rows {
 		if row.Ra >= 180 {
 			rows[index].Ra -= 360
+		}
+		if row.MapType == "" && row.MapCatCatalog == "" && row.PhotometryProduct == "" {
+			// Older files included a map UUID without the remaining provenance fields.
+			rows[index].MapID = nil
+		} else if row.MapID == nil || *row.MapID == uuid.Nil || row.MapType == "" ||
+			row.MapCatCatalog == "" || row.PhotometryProduct == "" {
+			log.Fatalf("Incomplete map provenance in %s at row %d", filename, index+1)
 		}
 	}
 

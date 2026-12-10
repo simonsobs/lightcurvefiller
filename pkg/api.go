@@ -3,14 +3,15 @@ package lightcurvefiller
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"mime/multipart"
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -264,217 +265,138 @@ func (c LightServeConfiguration) UploadInstruments(telescope Telescope) {
 		}
 	}
 
-	url := fmt.Sprintf("%s/instruments/", c.host)
-	client := c.GetClient()
+	if err := c.UploadInstrumentRecords(instruments, false); err != nil {
+		log.Println(err)
+	}
+}
 
+// UploadInstrumentRecords registers the distinct bands measured by the reader.
+func (c LightServeConfiguration) UploadInstrumentRecords(instruments []InstrumentUpload, resume bool) error {
+	url := strings.TrimRight(c.host, "/") + "/instruments/"
+	if resume {
+		url += "?resume=true"
+	}
+	client := c.GetClient()
+	var failures error
 	for _, instrument := range instruments {
-		json_content, err := json.Marshal(instrument)
-
+		body, err := json.Marshal(instrument)
 		if err != nil {
-			log.Panic("Could not marshal instrument to JSON ", instrument)
+			return err
 		}
-
-		request, err := http.NewRequest(
-			http.MethodPut,
-			url,
-			bytes.NewBuffer(json_content),
-		)
-
+		request, err := http.NewRequest(http.MethodPut, url, bytes.NewReader(body))
 		if err != nil {
-			log.Panic("Error creating HTTP request")
+			return err
 		}
-
-		res, err := client.Do(request)
-
-		if err != nil || res.StatusCode != 200 {
-			log.Println("Failed to send data to /instruments/ endpoint ", res, err)
+		response, err := client.Do(request)
+		if err == nil {
+			if response.StatusCode != http.StatusOK {
+				err = HTTPStatusError(response)
+			} else {
+				_, err = io.Copy(io.Discard, response.Body)
+			}
+			response.Body.Close()
+		}
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("registering %s at %d GHz: %w", instrument.Module, instrument.Frequency, err))
 		}
 	}
+	return failures
 }
 
-func uploadDataBatch(
-	data *[]LightcurveDatapoint,
-	batch_size int,
-	url string,
-	client *http.Client,
-	batch_id <-chan int,
-	timing chan<- time.Duration,
-) {
-	for batch := range batch_id {
-		start_batch := batch * batch_size
-		end_batch := min((batch+1)*batch_size, len(*data))
-
-		data_upload := DataUpload{
-			FluxMeasurements: (*data)[start_batch:end_batch],
-		}
-
-		json_batch, err := json.Marshal(data_upload)
-
-		if err != nil {
-			log.Panic("Could not marshal lightcurve data to JSON")
-		}
-
-		status_code := 999
-		failures := 0
-		time_to_send := time.Duration(-1000)
-
-		for status_code != 200 {
-			start := time.Now()
-			request, err := http.NewRequest(
-				http.MethodPut,
-				url,
-				bytes.NewBuffer(json_batch),
-			)
-
-			if err != nil {
-				log.Panic("Error creating HTTP request")
-			}
-
-			res, err := client.Do(request)
-
-			if err != nil {
-				log.Println("Failed to send data to /observations/batch endpoint ", res)
-			}
-
-			status_code = res.StatusCode
-			time_to_send = time.Since(start)
-
-			if status_code != 200 {
-				log.Printf("Error uploading data: %d", status_code)
-				time.Sleep(time.Duration(failures*5) * time.Second)
-				failures += 1
-			}
-
-			if failures > 5 {
-				log.Panic("Failed over 5 times to send data to API endpoint")
-			}
-		}
-
-		timing <- time_to_send
-	}
-}
-
-func uploadCutoutBatch(
-	data *[]Cutout,
-	batch_size int,
-	url string,
-	client *http.Client,
-	batch_id <-chan int,
-	timing chan<- time.Duration,
-) {
-	for batch := range batch_id {
-		start_batch := batch * batch_size
-		end_batch := min((batch+1)*batch_size, len(*data))
-
-		data_upload := DataUpload{
-			Cutouts: (*data)[start_batch:end_batch],
-		}
-
-		json_batch, err := json.Marshal(data_upload)
-
-		if err != nil {
-			log.Panic("Could not marshal lightcurve data to JSON")
-		}
-
-		status_code := 999
-		failures := 0
-		time_to_send := time.Duration(-1000)
-
-		for status_code != 200 {
-			start := time.Now()
-			request, err := http.NewRequest(
-				http.MethodPut,
-				url,
-				bytes.NewBuffer(json_batch),
-			)
-
-			if err != nil {
-				log.Panic("Error creating HTTP request")
-			}
-
-			res, err := client.Do(request)
-
-			if err != nil {
-				body, readErr := io.ReadAll(res.Body)
-				res.Body.Close()
-				log.Println("Failed to send data to /observations/batch endpoint", res, body, readErr)
-			}
-
-			status_code = res.StatusCode
-			time_to_send = time.Since(start)
-
-			if status_code != 200 {
-				log.Printf("Error uploading data: %d", status_code)
-				time.Sleep(time.Duration(failures*5) * time.Second)
-				failures += 1
-			}
-
-			if failures > 5 {
-				log.Panic("Failed over 5 times to send data to API endpoint")
-			}
-		}
-
-		timing <- time_to_send
-	}
-}
-
-// Upload data to the Lightgest API in batches.
-// We always use the batch endpoint, it is much faster.
-// We upload data using goroutines in parallel.
+// UploadData uploads new flux measurements followed by their cutouts.
 func (c LightServeConfiguration) UploadData(data []LightcurveDatapoint, cutouts []Cutout) (time.Duration, []time.Duration) {
-	number_of_data_batches := int(math.Ceil(float64(len(data)) / float64(c.batch_size)))
-	number_of_cutout_batches := int(math.Ceil(float64(len(cutouts)) / float64(c.batch_size)))
-	total_batches := number_of_cutout_batches + number_of_data_batches
-	log.Printf("Uploading using %d batches\n", total_batches)
-	url := fmt.Sprintf("%s/observations/batch", c.host)
+	return c.UploadObservationBatches(data, cutouts, false)
+}
+
+// UploadObservationBatches uploads observations, optionally reusing previously uploaded IDs.
+func (c LightServeConfiguration) UploadObservationBatches(data []LightcurveDatapoint, cutouts []Cutout, resume bool) (time.Duration, []time.Duration) {
+	if c.batch_size <= 0 || c.number_of_workers <= 0 {
+		log.Panic("Observation upload batch size and worker count must be positive")
+	}
+	url := strings.TrimRight(c.host, "/") + "/observations/batch"
+	if resume {
+		url += "?resume=true"
+	}
 	client := c.GetClient()
+	defer client.CloseIdleConnections()
 
-	data_batch_ids := make(chan int, number_of_data_batches)
-	data_timing_channel := make(chan time.Duration, number_of_data_batches)
+	var fluxBatches, cutoutBatches []DataUpload
+	for batch := range slices.Chunk(data, c.batch_size) {
+		fluxBatches = append(fluxBatches, DataUpload{FluxMeasurements: batch})
+	}
+	for batch := range slices.Chunk(cutouts, c.batch_size) {
+		cutoutBatches = append(cutoutBatches, DataUpload{Cutouts: batch})
+	}
+	log.Printf("Uploading using %d batches", len(fluxBatches)+len(cutoutBatches))
+
+	type batchResult struct {
+		duration time.Duration
+		err      error
+	}
 	var timings []time.Duration
-
 	start := time.Now()
-
-	// Upload all data before any cutouts because we rely on foreign key constraints
-	if data != nil {
-		for w := 1; w <= c.number_of_workers; w++ {
-			go uploadDataBatch(&data, c.batch_size, url, client, data_batch_ids, data_timing_channel)
+	// All fluxes must finish before uploading any of their cutouts.
+	for _, batches := range [][]DataUpload{fluxBatches, cutoutBatches} {
+		pending := make(chan DataUpload, len(batches))
+		completed := make(chan batchResult, len(batches))
+		for _, batch := range batches {
+			pending <- batch
 		}
-
-		for batch := range number_of_data_batches {
-			data_batch_ids <- batch
+		close(pending)
+		for range min(c.number_of_workers, len(batches)) {
+			go func() {
+				for batch := range pending {
+					duration, err := SendObservationBatch(client, url, batch)
+					completed <- batchResult{duration, err}
+				}
+			}()
 		}
-
-		close(data_batch_ids)
-
-		for range number_of_data_batches {
-			timings = append(timings, <-data_timing_channel)
+		var failures error
+		for range batches {
+			result := <-completed
+			timings = append(timings, result.duration)
+			failures = errors.Join(failures, result.err)
 		}
-	}
-
-	// Now we can upload the cutouts as we have confirmed we have all the flux measurements.
-	if cutouts != nil {
-		cutout_batch_ids := make(chan int, number_of_cutout_batches)
-		cutout_timing_channel := make(chan time.Duration, number_of_cutout_batches)
-
-		for w := 1; w <= c.number_of_workers; w++ {
-			go uploadCutoutBatch(&cutouts, c.batch_size, url, client, cutout_batch_ids, cutout_timing_channel)
-		}
-
-		for batch := range number_of_cutout_batches {
-			cutout_batch_ids <- batch
-		}
-
-		close(cutout_batch_ids)
-
-		for range number_of_cutout_batches {
-			timings = append(timings, <-cutout_timing_channel)
+		if failures != nil {
+			log.Panicf("uploading observations: %v", failures)
 		}
 	}
+	return time.Since(start), timings
+}
 
-	total_time := time.Since(start)
-
-	return total_time, timings
+// SendObservationBatch submits a batch and retries transient HTTP failures.
+func SendObservationBatch(client *http.Client, url string, batch DataUpload) (time.Duration, error) {
+	body, err := json.Marshal(batch)
+	if err != nil {
+		return 0, err
+	}
+	for attempt := 0; ; attempt++ {
+		request, err := http.NewRequest(http.MethodPut, url, bytes.NewReader(body))
+		if err != nil {
+			return 0, err
+		}
+		start := time.Now()
+		response, err := client.Do(request)
+		duration := time.Since(start)
+		if err == nil {
+			if response.StatusCode == http.StatusOK {
+				_, err = io.Copy(io.Discard, response.Body)
+				response.Body.Close()
+				return duration, err
+			}
+			err = HTTPStatusError(response)
+			response.Body.Close()
+			if response.StatusCode < 500 && response.StatusCode != http.StatusTooManyRequests &&
+				response.StatusCode != http.StatusRequestTimeout {
+				return duration, err
+			}
+		}
+		if attempt == 5 {
+			return duration, err
+		}
+		log.Printf("Retrying observation batch after %v", err)
+		time.Sleep(time.Duration(attempt*5) * time.Second)
+	}
 }
 
 // UploadParquet uploads a flux measurement file and panics if the upload fails.

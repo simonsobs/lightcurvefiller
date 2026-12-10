@@ -171,6 +171,37 @@ can reuse existing catalog UUIDs. If the map also supplies a review, the catalog
 data and review must match the stored record. A difference stops the upload with
 a conflict.
 
+When a lightcurve file includes map provenance, the reader preserves `map_id`,
+`map_type`, `mapcat_catalog`, and `photometry_product`. Cutouts share the flux
+measurement UUID. With `-instruments`, the reader registers each distinct
+module and frequency from the observations under the telescope named by
+`-telescope` (default `ACT`). Use `-resume` with the same Parquet files after
+an interrupted upload. The server reuses existing measurement and cutout IDs.
+
 The simulator's `LIGHTSERVE_UPLOAD_PARQUET=yes` mode requires
 `PARQUET_ENABLE=yes`. It sends fluxes as Parquet, then sends enabled cutouts
 through the observation batch endpoint.
+
+Moving Catalogs Between Hosts
+-----------------------------
+
+The same reader binary can download SOCat from LightServe and register local
+depth-one map records with LightGest.
+
+```shell
+go build -o lightcurvefiller-reader ./cmd/reader
+./lightcurvefiller-reader -download-socat ./socat.sqlite
+./lightcurvefiller-reader -map-manifest ./depth-one-maps.json
+```
+
+Configure the LightServe URL and read token using `READER_HOST`,
+`READER_USE_BEARER`, and `READER_BEARER_TOKEN`. Configure the LightGest URL
+and write token using `LIGHTSERVE_HOST`, `LIGHTSERVE_USE_BEARER`, and
+`LIGHTSERVE_BEARER_TOKEN`. Set `READER_ALLOW_SELF_SIGNED=no` to verify
+the LightServe TLS certificate with your system trust store.
+
+The manifest is a JSON array of LightcurveDB `DepthOneMap` records with
+explicit `map_id` values and RFC 3339 observation times. When a UUID already
+exists, LightServe confirms its name, tube slot, frequency, and observation
+interval before the reader reuses it. Existing paths on the server are
+preserved.

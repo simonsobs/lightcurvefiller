@@ -7,10 +7,6 @@ import (
 	"net/http"
 )
 
-// Creation of the HTTP Client
-var HTTP_CLIENT_SET bool = false
-var HTTP_CLIENT *http.Client
-
 type HeaderTransport struct {
 	Base            http.RoundTripper
 	TLSClientConfig *tls.Config
@@ -40,46 +36,44 @@ func (t *HeaderTransport) base() http.RoundTripper {
 	return http.DefaultTransport
 }
 
-// Set the global client variable
-func setClient(bearer string, use_bearer, allow_self_signed bool) {
+// NewClient creates an HTTP client for one API's credentials.
+func NewClient(bearer string, useBearer, allowSelfSigned bool) *http.Client {
 	transport := HeaderTransport{
 		Headers: map[string]string{
 			"Content-Type": "application/json",
 		},
 	}
 
-	if use_bearer {
+	if useBearer {
 		transport.Headers["Authorization"] = fmt.Sprintf("Bearer %s", bearer)
 		log.Printf("Added bearer authorization header")
 	}
 
-	if allow_self_signed {
-		transport.TLSClientConfig = &tls.Config{
+	if allowSelfSigned {
+		base := http.DefaultTransport.(*http.Transport).Clone()
+		base.TLSClientConfig = &tls.Config{
 			InsecureSkipVerify: true,
 		}
+		transport.Base = base
 		log.Printf("Added TLSClientConfig required for self-signed certificates")
 	}
 
-	HTTP_CLIENT = &http.Client{Transport: &transport}
-	HTTP_CLIENT_SET = true
+	return &http.Client{
+		Transport: &transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			origin := via[0].URL
+			if len(via) >= 10 || req.URL.Scheme != origin.Scheme || req.URL.Host != origin.Host {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
 }
 
 func (c LightServeConfiguration) GetClient() *http.Client {
-	if HTTP_CLIENT_SET {
-		return HTTP_CLIENT
-	}
-
-	setClient(c.bearer, c.use_bearer, c.allow_self_signed)
-
-	return c.GetClient()
+	return NewClient(c.bearer, c.use_bearer, c.allow_self_signed)
 }
 
 func (c ReaderConfiguration) GetClient() *http.Client {
-	if HTTP_CLIENT_SET {
-		return HTTP_CLIENT
-	}
-
-	setClient(c.bearer, c.use_bearer, c.allow_self_signed)
-
-	return c.GetClient()
+	return NewClient(c.bearer, c.use_bearer, c.allow_self_signed)
 }

@@ -80,6 +80,11 @@ type LightcurveDatapoint struct {
 	FlagOverrides  uint32    `json:"flag_overrides" parquet:"flag_overrides"`
 	Assignment     int64     `json:"assignment" parquet:"assignment"`
 	Extra          any       `json:"extra" parquet:"extra"`
+
+	MapID             *uuid.UUID `json:"map_id,omitempty" parquet:"map_id,optional"`
+	MapType           string     `json:"map_type,omitempty" parquet:"map_type,optional"`
+	MapCatCatalog     string     `json:"mapcat_catalog,omitempty" parquet:"mapcat_catalog,optional"`
+	PhotometryProduct string     `json:"photometry_product,omitempty" parquet:"photometry_product,optional"`
 }
 
 func NewLightcurve(configuration LightcurveConfiguration) Lightcurve {
