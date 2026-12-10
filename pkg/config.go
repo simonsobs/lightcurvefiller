@@ -18,6 +18,7 @@ type LightcurveFillerConfig struct {
 	Reader          ReaderConfiguration
 	Benchmark       BenchmarkConfiguration
 	NumberOfObjects int
+	CandidateCount  int
 	PrintConfig     bool
 	LogToFile       string
 }
@@ -409,6 +410,7 @@ func ReadConfigFromEnvironment() LightcurveFillerConfig {
 		Reader:          ReadReaderConfigurationFromEnvironment(),
 		Benchmark:       ReadBenchmarkConfigFromEnvironment(),
 		NumberOfObjects: readIntEnv("NUMBER_OF_OBJECTS", 100),
+		CandidateCount:  readIntEnv("NUMBER_OF_CANDIDATES", 0),
 		PrintConfig:     readBoolEnv("PRINT_CONFIG", true),
 		LogToFile:       readStringEnv("LOG_FILE", ""),
 	}
@@ -422,6 +424,7 @@ func ReadConfigFromEnvironment() LightcurveFillerConfig {
 		config.Reader.Print()
 		config.Benchmark.Print()
 		fmt.Printf("NUMBER_OF_OBJECTS=%d\n", config.NumberOfObjects)
+		fmt.Printf("NUMBER_OF_CANDIDATES=%d\n", config.CandidateCount)
 		fmt.Printf("PRINT_CONFIG=%s\n", "yes")
 		fmt.Printf("LOG_FILE=%s\n", config.LogToFile)
 	}
@@ -441,13 +444,22 @@ func (c LightcurveFillerConfig) Run() {
 		defer file.Close()
 	}
 
-	lightcurves := make([]Lightcurve, c.NumberOfObjects)
+	if c.NumberOfObjects < 0 || c.CandidateCount < 0 {
+		log.Panic("Source counts must be nonnegative")
+	}
+	if c.Lightserve.enable && c.Lightserve.upload_parquet && !c.Parquet.enable {
+		log.Panic("LIGHTSERVE_UPLOAD_PARQUET requires PARQUET_ENABLE")
+	}
+	lightcurves := make([]Lightcurve, c.NumberOfObjects, c.NumberOfObjects+c.CandidateCount)
 
 	for index := range lightcurves {
 		lightcurves[index] = NewLightcurve(c.Lightcurve)
 	}
 
-	// Upload necessary metadata to lightserve
+	number_of_observing_periods := c.Campaign.End.Sub(c.Campaign.Start) / c.Campaign.Interval
+	var sources []SourceUpload
+
+	// Register the catalog once, together with the first interval's candidates.
 	if c.Lightserve.enable {
 		if c.Lightserve.upload_instruments {
 			before_upload_instruments := time.Now()
@@ -458,26 +470,30 @@ func (c LightcurveFillerConfig) Run() {
 			)
 		}
 
-		sources := make([]SourceUpload, len(lightcurves))
+		sources = make([]SourceUpload, len(lightcurves))
 		for i, l := range lightcurves {
 			sources[i] = l.GenerateSource()
 		}
 
-		before_upload_sources := time.Now()
-		c.Lightserve.UploadSources(sources)
-		log.Printf(
-			"Successfully uploaded source metadata, took %d ms\n",
-			time.Since(before_upload_sources).Milliseconds(),
-		)
+		if number_of_observing_periods <= 0 {
+			c.Lightserve.UploadSources(sources)
+		}
 	}
-
-	number_of_observing_periods := c.Campaign.End.Sub(c.Campaign.Start) / c.Campaign.Interval
 
 	for observing_period := range number_of_observing_periods {
 		internal_time := c.Campaign.Start.Add(c.Campaign.Interval * observing_period)
 
 		before_generation := time.Now()
-		observations := c.Campaign.ObserveLightcurvesAt(lightcurves, internal_time)
+		targets := lightcurves
+		for range c.CandidateCount {
+			candidate := NewLightcurve(c.Lightcurve)
+			candidate.Assignment = PendingAssignment
+			targets = append(targets, candidate)
+			if c.Lightserve.enable {
+				sources = append(sources, candidate.GenerateSource())
+			}
+		}
+		observations := c.Campaign.ObserveLightcurvesAt(targets, internal_time)
 		time_to_generate := time.Since(before_generation)
 
 		log.Printf(
@@ -503,9 +519,17 @@ func (c LightcurveFillerConfig) Run() {
 			)
 		}
 
+		if c.Lightserve.enable {
+			c.Lightserve.UploadSources(sources)
+			sources = nil
+		}
+
 		if c.Parquet.enable {
 			before_parquet := time.Now()
 			filename, err := c.Parquet.WriteData(observations, internal_time)
+			if err != nil {
+				log.Panic(err)
+			}
 			time_to_parquet := time.Since(before_parquet)
 			log.Printf(
 				"Wrote parquet data to disk for time %s (took %d ms)\n",
@@ -513,13 +537,12 @@ func (c LightcurveFillerConfig) Run() {
 				time_to_parquet.Milliseconds(),
 			)
 
-			if err != nil {
-				log.Printf("Unable to write parquet file\n")
-			}
-
 			if c.Lightserve.enable && c.Lightserve.upload_parquet {
 				before_parquet_upload := time.Now()
-				err = c.Lightserve.UploadParquet(filename)
+				c.Lightserve.UploadParquet(filename)
+				if len(cutouts) > 0 {
+					c.Lightserve.UploadData(nil, cutouts)
+				}
 				time_to_upload := time.Since(before_parquet_upload)
 
 				log.Printf(
@@ -528,10 +551,6 @@ func (c LightcurveFillerConfig) Run() {
 					internal_time.Format(time.DateOnly),
 					time_to_upload.Milliseconds(),
 				)
-
-				if err != nil {
-					log.Printf("Failed to upload data to parquet endpoint\n")
-				}
 			}
 		}
 

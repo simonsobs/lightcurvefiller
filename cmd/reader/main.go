@@ -93,6 +93,7 @@ func main() {
 	}
 
 	lightserve_config.UploadInstruments(upload_telescope)
+	upload_sources = lc.SourcesForUpload(upload_sources, upload_data.FluxMeasurements)
 	lightserve_config.UploadSources(upload_sources)
 	lightserve_config.UploadData(upload_data.FluxMeasurements, upload_data.Cutouts)
 }

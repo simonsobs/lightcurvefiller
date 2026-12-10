@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,14 +33,85 @@ type InstrumentUploadDetails struct {
 	Detail string `json:"detail"`
 }
 
-// Helper type for uploading sources
+// SourceUpload holds a catalog source and its optional candidate review.
 type SourceUpload struct {
-	SourceID uuid.UUID `json:"source_id" parquet:"source_id"`
-	Name     string    `json:"name" parquet:"name"`
-	Ra       float64   `json:"ra" parquet:"ra"`
-	Dec      float64   `json:"dec" parquet:"dec"`
-	Variable bool      `json:"variable" parquet:"variable"`
-	Extra    any       `json:"extra" parquet:"extra,variant"`
+	SourceID       uuid.UUID  `json:"source_id" parquet:"source_id"`
+	Name           *string    `json:"name" parquet:"name,optional"`
+	Ra             *float64   `json:"ra" parquet:"ra,optional"`
+	Dec            *float64   `json:"dec" parquet:"dec,optional"`
+	FluxMjy        *float64   `json:"flux_mjy,omitempty" parquet:"flux_mjy,optional"`
+	Monitored      bool       `json:"monitored" parquet:"monitored"`
+	Pointing       bool       `json:"pointing" parquet:"pointing"`
+	Variable       bool       `json:"variable" parquet:"variable"`
+	Extra          any        `json:"extra" parquet:"extra,variant"`
+	Properties     any        `json:"properties,omitempty" parquet:"properties,variant"`
+	FirstSeen      *time.Time `json:"first_seen,omitempty" parquet:"first_seen,optional"`
+	LastSeen       *time.Time `json:"last_seen,omitempty" parquet:"last_seen,optional"`
+	Status         *string    `json:"status,omitempty" parquet:"status,optional"`
+	Version        *int64     `json:"version,omitempty" parquet:"version,optional"`
+	ReviewedBy     *string    `json:"reviewed_by,omitempty" parquet:"reviewed_by,optional"`
+	ReviewedAt     *time.Time `json:"reviewed_at,omitempty" parquet:"reviewed_at,optional"`
+	ReviewMetadata any        `json:"review_metadata,omitempty" parquet:"review_metadata,variant"`
+	mapReference   bool       // Measurements can refer to a catalog source created by an earlier map.
+}
+
+// CanonicalJSON encodes the complete source as returned by LightGest for upload retries.
+func (s SourceUpload) CanonicalJSON() []byte {
+	if s.Ra != nil && *s.Ra >= 180 {
+		signed := *s.Ra - 360
+		s.Ra = &signed
+	}
+	for _, field := range []**time.Time{&s.FirstSeen, &s.LastSeen, &s.ReviewedAt} {
+		if *field != nil {
+			utc := (*field).UTC()
+			*field = &utc
+		}
+	}
+
+	data, err := json.Marshal(s)
+	if err != nil {
+		log.Panicf("encoding source %s: %v", s.SourceID, err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var fields map[string]any
+	if err := decoder.Decode(&fields); err != nil {
+		log.Panicf("decoding source %s: %v", s.SourceID, err)
+	}
+
+	// LightGest fills omitted keys in these metadata objects on creation.
+	for field, defaults := range map[string]map[string]any{
+		"extra": {
+			"cross_matches": []string{}, "flags": []string{}, "simulation_scenario": nil,
+			"reference_name": nil, "simulation_seed": nil,
+		},
+		"properties": {"median_flux": map[string]float64{}},
+	} {
+		if metadata, ok := fields[field].(map[string]any); ok {
+			for key, value := range defaults {
+				if _, supplied := metadata[key]; !supplied {
+					metadata[key] = value
+				}
+			}
+		}
+	}
+	// LightGest stores median flux values as floats, including integer inputs.
+	properties, _ := fields["properties"].(map[string]any)
+	fluxes, _ := properties["median_flux"].(map[string]any)
+	for band, value := range fluxes {
+		if number, ok := value.(json.Number); ok {
+			flux, err := number.Float64()
+			if err != nil {
+				log.Panicf("decoding median flux for source %s: %v", s.SourceID, err)
+			}
+			fluxes[band] = flux
+		}
+	}
+	data, err = json.Marshal(fields)
+	if err != nil {
+		log.Panicf("encoding source %s: %v", s.SourceID, err)
+	}
+	return data
 }
 
 // Helper type for uploading modules as 'instruments'
@@ -57,18 +129,54 @@ type DataUpload struct {
 	Cutouts          []Cutout              `json:"cutouts"`
 }
 
-// Upload source information to the Lightgest API.
+const (
+	PendingAssignment int64 = 1
+	NoiseAssignment   int64 = 3
+)
+
+// SourcesForUpload fills in missing source positions from their earliest flux in the file.
+func SourcesForUpload(sources []SourceUpload, data []LightcurveDatapoint) []SourceUpload {
+	sources = slices.Clone(sources)
+	known := make(map[uuid.UUID]int, len(sources))
+	for i, source := range sources {
+		if _, found := known[source.SourceID]; found {
+			log.Panicf("Duplicate source UUID in source file: %s", source.SourceID)
+		}
+		sources[i].mapReference = false
+		known[source.SourceID] = i
+	}
+
+	earliest := make(map[uuid.UUID]LightcurveDatapoint)
+	for _, row := range data {
+		if index, found := known[row.SourceID]; found {
+			sources[index].mapReference = true
+			continue
+		}
+		if row.SourceID == uuid.Nil {
+			log.Panic("Cannot create a source from a flux row without a source UUID")
+		}
+
+		if first, found := earliest[row.SourceID]; !found || row.Time.Before(first.Time) {
+			earliest[row.SourceID] = row
+		}
+	}
+
+	for _, row := range earliest {
+		sources = append(sources, SourceUpload{SourceID: row.SourceID, Ra: &row.Ra, Dec: &row.Dec, mapReference: true})
+	}
+	return sources
+}
+
+// UploadSources creates sources in batches and reuses previously uploaded UUIDs.
 func (c LightServeConfiguration) UploadSources(sources []SourceUpload) {
 	url := fmt.Sprintf("%s/sources/batch", c.host)
 	client := c.GetClient()
-	number_of_batches := int(math.Ceil(float64(len(sources)) / float64(c.batch_size)))
+	if c.batch_size <= 0 {
+		log.Panic("Source upload batch size must be positive")
+	}
 
-	for batch := range number_of_batches {
-		start_batch := batch * c.batch_size
-		end_batch := min((batch+1)*c.batch_size, len(sources))
-
-		batched_data := sources[start_batch:end_batch]
-		json_content, err := json.Marshal(batched_data)
+	for batch := range slices.Chunk(sources, c.batch_size) {
+		json_content, err := json.Marshal(batch)
 
 		if err != nil {
 			log.Panic("Could not marshal source batch to JSON")
@@ -86,8 +194,50 @@ func (c LightServeConfiguration) UploadSources(sources []SourceUpload) {
 
 		res, err := client.Do(request)
 
-		if err != nil || res.StatusCode != 200 {
-			log.Println("Failed to send data to /sources/batch endpoint ", res)
+		if err != nil {
+			log.Panic(err)
+		}
+		res.Body.Close()
+		if res.StatusCode == http.StatusConflict {
+			// Successive maps may contain both known and new source UUIDs.
+			known, err := client.Get(c.host + "/sources/")
+			if err != nil {
+				log.Panic(err)
+			}
+			var registered []SourceUpload
+			decoder := json.NewDecoder(known.Body)
+			decoder.UseNumber()
+			err = decoder.Decode(&registered)
+			known.Body.Close()
+			if known.StatusCode != http.StatusOK || err != nil {
+				log.Panicf("listing catalog sources: %s (%v)", known.Status, err)
+			}
+			records := make(map[uuid.UUID]SourceUpload, len(registered))
+			for _, source := range registered {
+				records[source.SourceID] = source
+			}
+			var missing []SourceUpload
+			for _, source := range batch {
+				stored, found := records[source.SourceID]
+				if !found {
+					missing = append(missing, source)
+					continue
+				}
+				if source.mapReference && source.Status == nil {
+					log.Printf("Map measurements reference existing source %s. Keeping its stored catalog fields.", source.SourceID)
+					continue
+				}
+				if !bytes.Equal(source.CanonicalJSON(), stored.CanonicalJSON()) {
+					log.Panicf("source %s already exists with different source data: %s", source.SourceID, res.Status)
+				}
+			}
+			if len(missing) < len(batch) {
+				c.UploadSources(missing)
+				continue
+			}
+		}
+		if res.StatusCode != http.StatusOK {
+			log.Panicf("registering sources: %s", res.Status)
 		}
 	}
 }
@@ -327,9 +477,8 @@ func (c LightServeConfiguration) UploadData(data []LightcurveDatapoint, cutouts 
 	return total_time, timings
 }
 
-// Upload a parquet file that we just made to the API. Does not
-// currently support uploading of cutouts.
-func (c LightServeConfiguration) UploadParquet(filename string) error {
+// UploadParquet uploads a flux measurement file and panics if the upload fails.
+func (c LightServeConfiguration) UploadParquet(filename string) {
 	url := fmt.Sprintf("%s/observations/parquet", c.host)
 	client := c.GetClient()
 
@@ -337,7 +486,7 @@ func (c LightServeConfiguration) UploadParquet(filename string) error {
 
 	contents, err := os.ReadFile(filename)
 	if err != nil {
-		log.Panic("Unable to open file", filename)
+		log.Panicf("Unable to read %s: %v", filename, err)
 	}
 
 	var buf bytes.Buffer
@@ -345,13 +494,15 @@ func (c LightServeConfiguration) UploadParquet(filename string) error {
 	part, err := writer.CreateFormFile("file", "upload.parquet")
 
 	if err != nil {
-		log.Panic("Failed to create writer form file")
+		log.Panicf("Error creating multipart upload for %s: %v", filename, err)
 	}
 
-	part.Write(contents)
+	if _, err := part.Write(contents); err != nil {
+		log.Panicf("Error writing multipart upload for %s: %v", filename, err)
+	}
 
 	if err := writer.Close(); err != nil {
-		return err
+		log.Panicf("Error closing multipart upload for %s: %v", filename, err)
 	}
 
 	request, err := http.NewRequest(
@@ -359,28 +510,24 @@ func (c LightServeConfiguration) UploadParquet(filename string) error {
 		url,
 		&buf,
 	)
-	request.Header.Set("Content-Type", writer.FormDataContentType())
-
 	if err != nil {
-		log.Panic("Error creating HTTP request")
+		log.Panicf("Error creating upload request for %s: %v", filename, err)
 	}
+	request.Header.Set("Content-Type", writer.FormDataContentType())
 
 	log.Printf("Header Content-Type: %s", request.Header.Get("Content-Type"))
 	res, err := client.Do(request)
 
 	if err != nil {
-		log.Println("Failed to send data to /observations/parquet endpoint ", res)
+		log.Panicf("Error uploading %s: %v", filename, err)
 	}
+	defer res.Body.Close()
 
-	status_code := res.StatusCode
-
-	if status_code != 200 {
+	if res.StatusCode != http.StatusOK {
 		body, err := io.ReadAll(res.Body)
 		if err != nil {
-			return err
+			log.Panicf("Error uploading %s: %s (reading response: %v)", filename, res.Status, err)
 		}
-		log.Printf("Error uploading data: %d, %s\n", status_code, body)
+		log.Panicf("Error uploading %s: %s: %s", filename, res.Status, body)
 	}
-
-	return err
 }

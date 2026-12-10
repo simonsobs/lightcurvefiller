@@ -28,7 +28,6 @@ type ReaderConfiguration struct {
 // JSON Response from /sources; only partial information is required
 type sourceResponse struct {
 	SourceID string         `json:"source_id"` // SourceID
-	SOCatID  string         `json:"socat_id"`
 	Name     string         `json:"name"`
 	RA       float64        `json:"ra"`
 	Dec      float64        `json:"dec"`
@@ -93,7 +92,7 @@ func (c ReaderConfiguration) readFrequencyBinnedLightcurves(sources []sourceResp
 	client := c.GetClient()
 
 	for number_read < c.sources_to_read {
-		source := sources[RandomIntegerBetween(0, c.sources_to_read)]
+		source := sources[RandomIntegerBetween(0, len(sources))]
 		endpoint := fmt.Sprintf("lightcurves/%s/binned?%s", source.SourceID, parameters)
 
 		timings[number_read] = timedHTTPRequest(endpoint, c.host, client)
@@ -112,7 +111,7 @@ func (c ReaderConfiguration) readUnBinnedLightcurves(sources []sourceResponse) [
 	client := c.GetClient()
 
 	for number_read < c.sources_to_read {
-		source := sources[RandomIntegerBetween(0, c.sources_to_read)]
+		source := sources[RandomIntegerBetween(0, len(sources))]
 		endpoint := fmt.Sprintf("lightcurves/%s/unbinned", source.SourceID)
 
 		timings[number_read] = timedHTTPRequest(endpoint, c.host, client)
@@ -131,7 +130,7 @@ func (c ReaderConfiguration) readSourceSummaries(sources []sourceResponse) []tim
 	client := c.GetClient()
 
 	for number_read < c.sources_to_read {
-		source := sources[RandomIntegerBetween(0, c.sources_to_read)]
+		source := sources[RandomIntegerBetween(0, len(sources))]
 		endpoint := fmt.Sprintf("sources/%s/summary", source.SourceID)
 
 		timings[number_read] = timedHTTPRequest(endpoint, c.host, client)
@@ -145,6 +144,10 @@ func (c ReaderConfiguration) readSourceSummaries(sources []sourceResponse) []tim
 // Perform the 'read' trials and return data
 func (c ReaderConfiguration) ReadData(b BenchmarkConfiguration) {
 	sources := c.ReadSourceIDs()
+	if len(sources) == 0 {
+		log.Println("No catalog sources available for read benchmarks")
+		return
+	}
 
 	if c.read_frequency {
 		start := time.Now()

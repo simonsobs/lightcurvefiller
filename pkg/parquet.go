@@ -1,13 +1,16 @@
 package lightcurvefiller
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"path"
 	"reflect"
+	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go"
 )
 
@@ -16,6 +19,13 @@ type ParquetConfiguration struct {
 	enable    bool
 	base_path string
 	compress  bool
+}
+
+// LightcurveDB writes UUIDs as strings; SOTRPLib writes their 16-byte representation.
+type parquetUUIDColumn struct{ parquet.Type }
+
+func (t parquetUUIDColumn) AssignValue(dst reflect.Value, value parquet.Value) error {
+	return dst.Addr().Interface().(*uuid.UUID).Scan(value.ByteArray())
 }
 
 // Read a parquet file. This wrapper is needed to support `any` values in the
@@ -40,13 +50,27 @@ func ReadParquetFile[T any](filename string) ([]T, error) {
 		return nil, err
 	}
 
+	// A pending-only map has zero catalog columns and no pages to index.
+	parquet_file, err := parquet.OpenFile(f, info.Size(), parquet.SkipPageIndex(true))
+	if err != nil {
+		return nil, err
+	}
+	if parquet_file.NumRows() == 0 {
+		return nil, nil
+	}
 	if reflect.TypeFor[T]() == reflect.TypeFor[Cutout]() {
 		// Decode the nested pixel arrays using the Go struct's list schema.
 		return parquet.Read[T](f, info.Size())
 	}
-	parquet_file, err := parquet.OpenFile(f, info.Size())
-	if err != nil {
-		return nil, err
+	if reflect.TypeFor[T]() == reflect.TypeFor[SourceUpload]() {
+		if parquet_file.Root().Column("source_id") == nil {
+			return nil, fmt.Errorf("source file is missing the source_id column")
+		}
+		for _, name := range []string{"ra", "dec", "extra"} {
+			if parquet_file.Root().Column("candidate_"+name) != nil {
+				return nil, fmt.Errorf("source column candidate_%s is unsupported: use %s", name, name)
+			}
+		}
 	}
 
 	target_schema := parquet.SchemaOf(new(T))
@@ -54,7 +78,15 @@ func ReadParquetFile[T any](filename string) ([]T, error) {
 	for _, field := range target_schema.Fields() {
 		column := parquet_file.Root().Column(field.Name())
 		if column != nil {
-			fields[field.Name()] = column
+			var node parquet.Node = column
+			if reflect.TypeFor[T]() == reflect.TypeFor[SourceUpload]() &&
+				field.Name() == "source_id" && column.Type().Kind() == parquet.ByteArray {
+				node = parquet.Leaf(parquetUUIDColumn{column.Type()})
+			}
+			if (field.Optional() || column.Optional()) && node.Required() {
+				node = parquet.Optional(node)
+			}
+			fields[field.Name()] = node
 		}
 	}
 
@@ -95,7 +127,9 @@ func ReadLightcurveFromParquet(filename string) []LightcurveDatapoint {
 	}
 
 	for index, row := range rows {
-		rows[index].Ra = row.Ra - 180.0
+		if row.Ra >= 180 {
+			rows[index].Ra -= 360
+		}
 	}
 
 	return rows
@@ -118,14 +152,34 @@ func ReadCutoutFromParquet(filename string) []Cutout {
 func ReadSourceFromParquet(filename string) []SourceUpload {
 	log.Printf("Reading parquet file at %s to extract source information", filename)
 
-	rows, err := parquet.ReadFile[SourceUpload](filename)
+	rows, err := ReadParquetFile[SourceUpload](filename)
 
 	if err != nil {
 		log.Fatalln("Unable to read parquet file at", filename, err)
 	}
 
-	for index := range rows {
-		rows[index].Ra = rows[index].Ra - 180.0
+	for i := range rows {
+		source := &rows[i]
+		if source.SourceID == uuid.Nil {
+			log.Panicf("missing or zero source_id in %s at row %d", filename, i+1)
+		}
+		if source.Ra != nil && *source.Ra >= 180 {
+			*source.Ra -= 360
+		}
+
+		// LightcurveDB stores metadata objects as JSON text in sources.parquet.
+		for _, field := range []*any{&source.Extra, &source.Properties, &source.ReviewMetadata} {
+			if value, ok := (*field).(string); ok {
+				if !json.Valid([]byte(value)) {
+					log.Panicf("invalid JSON metadata for source %s in %s", source.SourceID, filename)
+				}
+				decoder := json.NewDecoder(strings.NewReader(value))
+				decoder.UseNumber()
+				if err := decoder.Decode(field); err != nil {
+					log.Panicf("decoding metadata for source %s in %s: %v", source.SourceID, filename, err)
+				}
+			}
+		}
 	}
 
 	return rows

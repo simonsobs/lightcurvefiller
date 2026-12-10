@@ -11,6 +11,12 @@ sets bit 0, and the next sample sets and overrides that bit. The selection
 rotates by source and observing day. A simulated cutout carries the same masks
 as its measurement.
 
+`NUMBER_OF_OBJECTS` sets the number of catalog sources observed throughout
+the campaign. `NUMBER_OF_CANDIDATES` adds that many new pre-crossmatch sources
+per observing interval (default 0). Each gets a fresh UUID shared by its
+fluxes and cutouts across all modules and bands in that interval. Their
+photometry has `assignment=1` (pending). Catalog photometry uses 0 (forced).
+
 Requirements
 ------------
 
@@ -74,6 +80,7 @@ PARQUET_ENABLE=no
 PARQUET_BASE_PATH=.
 PARQUET_COMPRESS=yes
 NUMBER_OF_OBJECTS=100
+NUMBER_OF_CANDIDATES=0
 PRINT_CONFIG=yes
 LOG_FILE=
 READER_HOST=http://localhost:80/egress
@@ -137,3 +144,33 @@ Flux and cutout files store `flags` and `flag_overrides` as unsigned
 32-bit integer columns. Use zero for a clear mask.
 Each override bit clears the corresponding flag for that row when determining
 whether it is flagged.
+
+For pending detections, supply a lightcurve file containing `assignment=1`,
+the source and measurement UUIDs, sky position in degrees and observation
+time. SOTRPLib's optional noise detections use `assignment=3`. A matching
+cutout uses the same identifiers and assignment. Files without an assignment
+column default to forced photometry.
+
+The optional `-source` file supplies the same columns for every source.
+`ra` and `dec` give its position and can be null for moving objects.
+Each measurement carries its observed position. The required `source_id` is
+the UUID shared by LightcurveDB, SOCat, flux measurements and cutouts. Use
+`extra` for source metadata such as flags, reference names and cross-matches.
+A reviewed source can also carry its observation span,
+status, version, reviewer, decision time and `review_metadata`.
+The reader rejects source files with separate `candidate_ra`, `candidate_dec`
+or `candidate_extra` columns.
+
+For sources missing from that file,
+the reader takes the source UUID and position from its earliest measurement
+in the map. The reader sends all sources to `PUT /sources/batch` before
+uploading observations and reuses existing UUIDs across maps. Assignment
+and observation time travel with the observations. In a standalone source
+import, an existing UUID must match the entire stored record. Map measurements
+can reuse existing catalog UUIDs. If the map also supplies a review, the catalog
+data and review must match the stored record. A difference stops the upload with
+a conflict.
+
+The simulator's `LIGHTSERVE_UPLOAD_PARQUET=yes` mode requires
+`PARQUET_ENABLE=yes`. It sends fluxes as Parquet, then sends enabled cutouts
+through the observation batch endpoint.

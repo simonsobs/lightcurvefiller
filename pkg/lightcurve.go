@@ -51,6 +51,7 @@ type LightcurveConfiguration struct {
 
 type Lightcurve struct {
 	SourceID       uuid.UUID `json:"source_id"`
+	Assignment     int64     `json:"assignment"`
 	peak           time.Time
 	width          time.Duration
 	base           float64
@@ -123,6 +124,7 @@ func (l Lightcurve) GenerateDataPoint(t time.Time, m Module) [2]LightcurveDatapo
 		{
 			MeasurementID:  uuid.New(),
 			SourceID:       l.SourceID,
+			Assignment:     l.Assignment,
 			Time:           t,
 			Frequency:      m.Frequencies[0],
 			Module:         m.Identifier,
@@ -136,6 +138,7 @@ func (l Lightcurve) GenerateDataPoint(t time.Time, m Module) [2]LightcurveDatapo
 		{
 			MeasurementID:  uuid.New(),
 			SourceID:       l.SourceID,
+			Assignment:     l.Assignment,
 			Time:           t,
 			Frequency:      m.Frequencies[1],
 			Module:         m.Identifier,
@@ -154,9 +157,9 @@ func (l Lightcurve) GenerateDataPoint(t time.Time, m Module) [2]LightcurveDatapo
 func (l Lightcurve) GenerateSource() SourceUpload {
 	return SourceUpload{
 		SourceID: l.SourceID,
-		Name:     l.Name,
-		Ra:       l.Ra,
-		Dec:      l.Dec,
+		Name:     &l.Name,
+		Ra:       &l.Ra,
+		Dec:      &l.Dec,
 		Variable: false,
 		Extra:    nil,
 	}
