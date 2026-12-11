@@ -228,6 +228,10 @@ func ReadLightserveConfigFromEnvironment() LightServeConfiguration {
 		enable:             readBoolEnv("LIGHTSERVE_ENABLE", true),
 		number_of_workers:  readIntEnv("LIGHTSERVE_NUMBER_OF_WORKERS", 1),
 		upload_instruments: readBoolEnv("LIGHTSERVE_UPLOAD_INSTRUMENTS", true),
+		soauth: soauthConfiguration{
+			tokenTag:       os.Getenv("LIGHTSERVE_SOAUTH_TOKEN_TAG"),
+			identityServer: readStringEnv("SOAUTH_IDENTITY_SERVER", defaultSOAuthIdentityServer),
+		},
 	}
 }
 
@@ -267,6 +271,7 @@ func (s LightServeConfiguration) Print() {
 	fmt.Printf("LIGHTSERVE_UPLOAD_PARQUET=%s\n", parquet_string)
 	fmt.Printf("LIGHTSERVE_USE_BEARER=%s\n", bearer_string)
 	fmt.Printf("LIGHTSERVE_BEARER_TOKEN=%s\n", bearer_token_string)
+	fmt.Printf("LIGHTSERVE_SOAUTH_TOKEN_TAG=%s\n", s.soauth.tokenTag)
 	fmt.Printf("LIGHTSERVE_ALLOW_SELF_SIGNED=%s\n", self_signed_string)
 	fmt.Printf("LIGHTSERVE_ENABLE=%s\n", enable_string)
 	fmt.Printf("LIGHTSERVE_UPLOAD_INSTRUMENTS=%s\n", upload_instruments_string)
@@ -328,6 +333,10 @@ func ReadReaderConfigurationFromEnvironment() ReaderConfiguration {
 		read_summary:      readBoolEnv("READER_READ_SUMMARY", true),
 		start_time:        readTimeEnv("READER_START", time.Now().Add(-time.Duration(time.Hour*8760))),
 		end_time:          readTimeEnv("READER_END", time.Now()),
+		soauth: soauthConfiguration{
+			tokenTag:       os.Getenv("READER_SOAUTH_TOKEN_TAG"),
+			identityServer: readStringEnv("SOAUTH_IDENTITY_SERVER", defaultSOAuthIdentityServer),
+		},
 	}
 }
 
@@ -371,6 +380,7 @@ func (c ReaderConfiguration) Print() {
 	fmt.Printf("READER_HOST=%s\n", c.host)
 	fmt.Printf("READER_USE_BEARER=%s\n", bearer_string)
 	fmt.Printf("READER_BEARER_TOKEN=%s\n", bearer_token_string)
+	fmt.Printf("READER_SOAUTH_TOKEN_TAG=%s\n", c.soauth.tokenTag)
 	fmt.Printf("READER_ALLOW_SELF_SIGNED=%s\n", self_signed_string)
 	fmt.Printf("READER_SOURCES_TO_READ=%d\n", c.sources_to_read)
 	fmt.Printf("READER_READ_FREQUENCY=%s\n", frequency_string)

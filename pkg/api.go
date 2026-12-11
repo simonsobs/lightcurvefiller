@@ -28,6 +28,8 @@ type LightServeConfiguration struct {
 	enable             bool   // Whether to actually upload things to lightserve
 	upload_instruments bool   // Whether to upload telescope/instrument metadata
 	number_of_workers  int    // Number of upload workers for 'actual' data
+
+	soauth soauthConfiguration
 }
 
 type InstrumentUploadDetails struct {

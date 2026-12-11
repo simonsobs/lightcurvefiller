@@ -71,9 +71,9 @@ func NewClient(bearer string, useBearer, allowSelfSigned bool) *http.Client {
 }
 
 func (c LightServeConfiguration) GetClient() *http.Client {
-	return NewClient(c.bearer, c.use_bearer, c.allow_self_signed)
+	return c.soauth.Client(c.bearer, c.use_bearer, c.allow_self_signed)
 }
 
 func (c ReaderConfiguration) GetClient() *http.Client {
-	return NewClient(c.bearer, c.use_bearer, c.allow_self_signed)
+	return c.soauth.Client(c.bearer, c.use_bearer, c.allow_self_signed)
 }

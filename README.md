@@ -68,6 +68,7 @@ OBSERVATION_END=2026-03-13
 LIGHTSERVE_UPLOAD_PARQUET=no
 LIGHTSERVE_USE_BEARER=no
 LIGHTSERVE_BEARER_TOKEN=
+LIGHTSERVE_SOAUTH_TOKEN_TAG=
 LIGHTSERVE_ALLOW_SELF_SIGNED=no
 LIGHTSERVE_ENABLE=yes
 LIGHTSERVE_NUMBER_OF_WORKERS=1
@@ -86,6 +87,7 @@ LOG_FILE=
 READER_HOST=http://localhost:80/egress
 READER_USE_BEARER=no
 READER_BEARER_TOKEN=
+READER_SOAUTH_TOKEN_TAG=
 READER_ALLOW_SELF_SIGNED=yes
 READER_SOURCES_TO_READ=2048
 READER_READ_FREQUENCY=yes
@@ -96,6 +98,52 @@ READER_END=2025-01-01
 BENCHMARK_SAVE=yes
 BENCHMARK_DIRECTRORY=benchmark
 ```
+
+SOAuth
+------
+
+Set `READER_SOAUTH_TOKEN_TAG` to a cached SOAuth tag with `lcs:read` access to
+LightServe. Set `LIGHTSERVE_SOAUTH_TOKEN_TAG` to a tag with `lcs:create`
+access to LightGest.
+
+```sh
+export READER_SOAUTH_TOKEN_TAG=lightserve-read
+export LIGHTSERVE_SOAUTH_TOKEN_TAG=lightgest-write
+```
+
+The tag selects `~/.config/soauth/<token_tag>`, the cache used by Python's
+`soauth.toolkit.client.SOAuth`. An access token with less than five minutes
+remaining is refreshed through the SOAuth identity server. The refreshed
+access and refresh tokens are saved to the same file. Set
+`SOAUTH_IDENTITY_SERVER` to the base URL of a custom identity server.
+
+For a new tag, initialize the cache once with Python using the SOAuth API key
+for that tag. Run this under the same account as LightCurveFiller.
+
+```python
+import os
+from getpass import getpass
+
+from soauth.toolkit.client import SOAuth
+
+auth = SOAuth(
+    "lightserve-read",
+    api_key=getpass("SOAuth API key: "),
+    identity_server=os.getenv("SOAUTH_IDENTITY_SERVER") or None,
+)
+_ = auth.sync_get_token()
+```
+
+Initialize the write tag with its API key in the same way. LightCurveFiller
+and Python can reuse the same tag when each client exits before the next one
+starts. Python keeps tokens in memory, so use separate tags and API keys for
+overlapping processes.
+
+If LightCurveFiller refreshes credentials but cannot replace the cache file,
+the error gives the path to a private recovery file. Fix the filesystem issue
+and move that file to the tag's cache path before using the tag again.
+
+An endpoint's SOAuth tag takes precedence over its static bearer settings.
 
 Plotting benchmark results
 --------------------------
@@ -194,12 +242,12 @@ go build -o lightcurvefiller-reader ./cmd/reader
 ./lightcurvefiller-reader -map-manifest ./depth-one-maps.json -map-coverage ./sky-coverage.json
 ```
 
-Configure the LightServe URL and read token using `READER_HOST`,
-`READER_USE_BEARER`, and `READER_BEARER_TOKEN`. Configure the LightGest URL
-and write token using `LIGHTSERVE_HOST`, `LIGHTSERVE_USE_BEARER`, and
-`LIGHTSERVE_BEARER_TOKEN`. The reader also uses the LightServe credentials
-to check conflicting source uploads. Set `READER_ALLOW_SELF_SIGNED=no` to
-verify the LightServe TLS certificate with your system trust store.
+Configure the LightServe URL with `READER_HOST` and the LightGest URL with
+`LIGHTSERVE_HOST`. For static tokens, set `READER_USE_BEARER=yes` with
+`READER_BEARER_TOKEN` and `LIGHTSERVE_USE_BEARER=yes` with
+`LIGHTSERVE_BEARER_TOKEN`. The reader also uses the LightServe credentials to
+check conflicting source uploads. Set `READER_ALLOW_SELF_SIGNED=no` to verify
+the LightServe TLS certificate with your system trust store. [SOAuth setup](#soauth)
 
 The manifest is a JSON array of LightcurveDB `DepthOneMap` records with
 explicit `map_id` values and RFC 3339 observation times. When a UUID already

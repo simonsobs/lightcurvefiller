@@ -23,6 +23,8 @@ type ReaderConfiguration struct {
 	read_summary      bool      // Whether to read the source summary
 	start_time        time.Time // Start date for querying
 	end_time          time.Time // End date for querying
+
+	soauth soauthConfiguration
 }
 
 // JSON Response from /sources; only partial information is required
