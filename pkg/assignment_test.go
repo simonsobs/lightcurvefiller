@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +17,12 @@ import (
 
 func TestRejectedUploadsPanic(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if (r.Method != http.MethodPut || r.URL.Path != "/sources/batch") &&
+			(r.Method != http.MethodPost || r.URL.Path != "/observations/parquet") {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			http.Error(w, "unexpected request", http.StatusMethodNotAllowed)
+			return
+		}
 		http.Error(w, "rejected", http.StatusConflict)
 	}))
 	defer server.Close()
@@ -35,7 +42,9 @@ func TestRejectedUploadsPanic(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {
-				if failure := recover(); !strings.Contains(fmt.Sprint(failure), "409") {
+				failure := recover()
+				message := fmt.Sprint(failure)
+				if !strings.Contains(message, "409") || !strings.Contains(message, "rejected") {
 					t.Fatalf("expected upload rejection, got %v", failure)
 				}
 			}()
@@ -44,44 +53,11 @@ func TestRejectedUploadsPanic(t *testing.T) {
 	}
 }
 
-func TestSourceBatchRetriesMissingIdentities(t *testing.T) {
+func TestSourceBatchSubmitsExistingAndNewSources(t *testing.T) {
 	known, fresh := uuid.New(), uuid.New()
-	var batches [][]SourceUpload
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		switch req.URL.Path {
-		case "/sources/batch":
-			var batch []SourceUpload
-			if err := json.NewDecoder(req.Body).Decode(&batch); err != nil {
-				t.Error(err)
-			}
-			batches = append(batches, batch)
-			if len(batches) == 1 {
-				w.WriteHeader(http.StatusConflict)
-			}
-		case "/sources/":
-			json.NewEncoder(w).Encode([]SourceUpload{{SourceID: known}})
-		default:
-			t.Errorf("unexpected endpoint %s", req.URL.Path)
-		}
-	}))
-	defer server.Close()
-
-	config := LightServeConfiguration{host: server.URL, batch_size: 3}
-	name := "new source"
-	config.UploadSources([]SourceUpload{{SourceID: known}, {SourceID: fresh, Name: &name}})
-	if len(batches) != 2 || len(batches[0]) != 2 || len(batches[1]) != 1 {
-		t.Fatalf("unexpected source batches: %v", batches)
-	}
-	retry := batches[1]
-	if retry[0].SourceID != fresh || retry[0].Name == nil || *retry[0].Name != name {
-		t.Errorf("expected new source with its name, got %v", retry)
-	}
-}
-
-func TestSourceBatchChecksConflictsWithReadCredentials(t *testing.T) {
-	known, fresh := uuid.New(), uuid.New()
-	var batches [][]SourceUpload
-	write := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	changedName, newName := "map name", "new source"
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPut || r.URL.Path != "/sources/batch" || r.Header.Get("Authorization") != "Bearer catalog-write" {
 			t.Errorf("unexpected source write: %s %s", r.Method, r.URL.Path)
 			http.Error(w, "unexpected source write", http.StatusForbidden)
@@ -90,36 +66,29 @@ func TestSourceBatchChecksConflictsWithReadCredentials(t *testing.T) {
 		var batch []SourceUpload
 		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
 			t.Error(err)
-		}
-		batches = append(batches, batch)
-		if len(batches) == 1 {
-			w.WriteHeader(http.StatusConflict)
-		}
-	}))
-	defer write.Close()
-
-	read := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer catalog-read" {
-			t.Errorf("unexpected source lookup: %s %s", r.Method, r.URL.Path)
-			http.Error(w, "unexpected source lookup", http.StatusForbidden)
+			http.Error(w, "invalid batch", http.StatusBadRequest)
 			return
 		}
-		switch r.URL.Path {
-		case "/sources/" + known.String():
-			json.NewEncoder(w).Encode(SourceUpload{SourceID: known})
-		case "/sources/" + fresh.String():
-			http.NotFound(w, r)
-		default:
-			t.Errorf("unexpected source endpoint: %s", r.URL.Path)
+		if len(batch) != 2 || batch[0].SourceID != known || batch[1].SourceID != fresh ||
+			batch[0].Name == nil || *batch[0].Name != changedName || batch[1].Name == nil || *batch[1].Name != newName {
+			t.Errorf("unexpected source batch: %+v", batch)
+			http.Error(w, "unexpected source batch", http.StatusBadRequest)
+			return
+		}
+		requests.Add(1)
+		// LightGest returns both UUIDs when PostgreSQL skips the existing source.
+		if err := json.NewEncoder(w).Encode([]uuid.UUID{known, fresh}); err != nil {
+			t.Error(err)
 		}
 	}))
-	defer read.Close()
+	defer server.Close()
 
-	writer := LightServeConfiguration{host: write.URL + "/", use_bearer: true, bearer: "catalog-write", batch_size: 3}
-	reader := ReaderConfiguration{host: read.URL + "/", use_bearer: true, bearer: "catalog-read"}
-	writer.UploadSourcesWithReader([]SourceUpload{{SourceID: known}, {SourceID: fresh}}, reader)
-	if len(batches) != 2 || len(batches[1]) != 1 || batches[1][0].SourceID != fresh {
-		t.Fatalf("expected retry to contain only the missing source, got %+v", batches)
+	config := LightServeConfiguration{host: server.URL + "/", use_bearer: true, bearer: "catalog-write", batch_size: 3}
+	sources := []SourceUpload{{SourceID: known, Name: &changedName}, {SourceID: fresh, Name: &newName}}
+	config.UploadSources(sources)
+	config.UploadSources(sources)
+	if count := requests.Load(); count != 2 {
+		t.Fatalf("expected one batch per upload, got %d requests", count)
 	}
 }
 
@@ -138,34 +107,6 @@ func TestSourcesForUploadKeepsCatalogMetadata(t *testing.T) {
 		rows[1].SourceID != inferred || rows[1].Ra == nil || *rows[1].Ra != 11 {
 		t.Fatalf("unexpected sources: %+v", rows)
 	}
-}
-
-func TestExistingCatalogSource(t *testing.T) {
-	id := uuid.New()
-	storedName, otherName := "catalog name", "map name"
-	stored := SourceUpload{SourceID: id, Name: &storedName}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.Method == http.MethodGet {
-			json.NewEncoder(w).Encode([]SourceUpload{stored})
-			return
-		}
-		http.Error(w, "duplicate source", http.StatusConflict)
-	}))
-	defer server.Close()
-	config := LightServeConfiguration{host: server.URL, batch_size: 1}
-	config.UploadSources(SourcesForUpload([]SourceUpload{stored}, nil))
-
-	catalog := []SourceUpload{{SourceID: id, Name: &otherName}}
-	observations := []LightcurveDatapoint{{SourceID: id}}
-	config.UploadSources(SourcesForUpload(catalog, observations))
-	config.UploadSources(SourcesForUpload(nil, observations))
-
-	defer func() {
-		if failure := recover(); !strings.Contains(fmt.Sprint(failure), "409") {
-			t.Fatalf("expected a standalone source conflict, got %v", failure)
-		}
-	}()
-	config.UploadSources(SourcesForUpload(catalog, nil))
 }
 
 func TestSourceParquetPreservesCatalogFields(t *testing.T) {
@@ -285,62 +226,6 @@ func TestSourceParquetRequiresSourceID(t *testing.T) {
 		}
 	}()
 	ReadSourceFromParquet(filename)
-}
-
-func TestExistingSourceWithReview(t *testing.T) {
-	id := uuid.New()
-	now := time.Now().UTC()
-	status, reviewer := "noise", "observer"
-	version := int64(3)
-	ra, dec := 0.0, 0.0
-	stored := SourceUpload{SourceID: id, Status: &status, Version: &version, FirstSeen: &now, LastSeen: &now,
-		ReviewedAt: &now, ReviewedBy: &reviewer, ReviewMetadata: map[string]any{"label": "stored"}}
-	signedRA, unsignedRA := -3.0, 357.0
-	stored.Ra, stored.Dec = &signedRA, &dec
-	stored.Extra = map[string]any{
-		"cross_matches": []string{}, "catalog": "A", "custom": "preserved",
-		"flags": []string{}, "simulation_seed": nil, "simulation_scenario": nil, "reference_name": nil,
-	}
-	stored.Properties = map[string]any{"median_flux": map[string]any{"i1_90": json.Number("2.0")}}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.Method == http.MethodGet {
-			json.NewEncoder(w).Encode([]SourceUpload{stored})
-			return
-		}
-		http.Error(w, "duplicate source", http.StatusConflict)
-	}))
-	defer server.Close()
-	config := LightServeConfiguration{host: server.URL, batch_size: 1}
-	original := stored
-	original.Ra = &unsignedRA
-	local := now.In(time.FixedZone("offset", -5*60*60))
-	original.ReviewedAt = &local
-	original.Extra = map[string]any{"catalog": "A", "custom": "preserved"}
-	original.Properties = map[string]any{"median_flux": map[string]int{"i1_90": 2}}
-	config.UploadSources([]SourceUpload{original})
-
-	for name, change := range map[string]func(*SourceUpload){
-		"name":     func(s *SourceUpload) { s.Name = &reviewer },
-		"coords":   func(s *SourceUpload) { s.Ra = &ra },
-		"catalog":  func(s *SourceUpload) { s.Extra = map[string]any{"catalog": "B", "custom": "preserved"} },
-		"property": func(s *SourceUpload) { s.Properties = map[string]any{"alert": true} },
-		"evidence": func(s *SourceUpload) { s.ReviewMetadata = map[string]any{"label": "revised"} },
-		"custom":   func(s *SourceUpload) { s.Extra = map[string]any{"catalog": "A", "custom": nil} },
-		"flags": func(s *SourceUpload) {
-			s.Extra = map[string]any{"catalog": "A", "custom": "preserved", "flags": []string{"flag"}}
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			changed := original
-			change(&changed)
-			defer func() {
-				if failure := recover(); !strings.Contains(fmt.Sprint(failure), "409") {
-					t.Fatalf("expected conflicting source data to fail, got %v", failure)
-				}
-			}()
-			config.UploadSources(SourcesForUpload([]SourceUpload{changed}, []LightcurveDatapoint{{SourceID: id}}))
-		})
-	}
 }
 
 func TestSimulatedCandidateCampaign(t *testing.T) {

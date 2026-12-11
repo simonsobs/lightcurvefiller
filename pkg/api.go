@@ -55,66 +55,6 @@ type SourceUpload struct {
 	ReviewedBy     *string    `json:"reviewed_by,omitempty" parquet:"reviewed_by,optional"`
 	ReviewedAt     *time.Time `json:"reviewed_at,omitempty" parquet:"reviewed_at,optional"`
 	ReviewMetadata any        `json:"review_metadata,omitempty" parquet:"review_metadata,variant"`
-	mapReference   bool       // Measurements can refer to a catalog source created by an earlier map.
-}
-
-// CanonicalJSON encodes the complete source as returned by LightGest for upload retries.
-func (s SourceUpload) CanonicalJSON() []byte {
-	if s.Ra != nil && *s.Ra >= 180 {
-		signed := *s.Ra - 360
-		s.Ra = &signed
-	}
-	for _, field := range []**time.Time{&s.FirstSeen, &s.LastSeen, &s.ReviewedAt} {
-		if *field != nil {
-			utc := (*field).UTC()
-			*field = &utc
-		}
-	}
-
-	data, err := json.Marshal(s)
-	if err != nil {
-		log.Panicf("encoding source %s: %v", s.SourceID, err)
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	var fields map[string]any
-	if err := decoder.Decode(&fields); err != nil {
-		log.Panicf("decoding source %s: %v", s.SourceID, err)
-	}
-
-	// LightGest fills omitted keys in these metadata objects on creation.
-	for field, defaults := range map[string]map[string]any{
-		"extra": {
-			"cross_matches": []string{}, "flags": []string{}, "simulation_scenario": nil,
-			"reference_name": nil, "simulation_seed": nil,
-		},
-		"properties": {"median_flux": map[string]float64{}},
-	} {
-		if metadata, ok := fields[field].(map[string]any); ok {
-			for key, value := range defaults {
-				if _, supplied := metadata[key]; !supplied {
-					metadata[key] = value
-				}
-			}
-		}
-	}
-	// LightGest stores median flux values as floats, including integer inputs.
-	properties, _ := fields["properties"].(map[string]any)
-	fluxes, _ := properties["median_flux"].(map[string]any)
-	for band, value := range fluxes {
-		if number, ok := value.(json.Number); ok {
-			flux, err := number.Float64()
-			if err != nil {
-				log.Panicf("decoding median flux for source %s: %v", s.SourceID, err)
-			}
-			fluxes[band] = flux
-		}
-	}
-	data, err = json.Marshal(fields)
-	if err != nil {
-		log.Panicf("encoding source %s: %v", s.SourceID, err)
-	}
-	return data
 }
 
 // Helper type for uploading modules as 'instruments'
@@ -140,19 +80,17 @@ const (
 // SourcesForUpload fills in missing source positions from their earliest flux in the file.
 func SourcesForUpload(sources []SourceUpload, data []LightcurveDatapoint) []SourceUpload {
 	sources = slices.Clone(sources)
-	known := make(map[uuid.UUID]int, len(sources))
-	for i, source := range sources {
+	known := make(map[uuid.UUID]struct{}, len(sources))
+	for _, source := range sources {
 		if _, found := known[source.SourceID]; found {
 			log.Panicf("Duplicate source UUID in source file: %s", source.SourceID)
 		}
-		sources[i].mapReference = false
-		known[source.SourceID] = i
+		known[source.SourceID] = struct{}{}
 	}
 
 	earliest := make(map[uuid.UUID]LightcurveDatapoint)
 	for _, row := range data {
-		if index, found := known[row.SourceID]; found {
-			sources[index].mapReference = true
+		if _, found := known[row.SourceID]; found {
 			continue
 		}
 		if row.SourceID == uuid.Nil {
@@ -165,122 +103,44 @@ func SourcesForUpload(sources []SourceUpload, data []LightcurveDatapoint) []Sour
 	}
 
 	for _, row := range earliest {
-		sources = append(sources, SourceUpload{SourceID: row.SourceID, Ra: &row.Ra, Dec: &row.Dec, mapReference: true})
+		sources = append(sources, SourceUpload{SourceID: row.SourceID, Ra: &row.Ra, Dec: &row.Dec})
 	}
 	return sources
 }
 
-// UploadSources creates sources in batches and reuses previously uploaded UUIDs.
+// UploadSources sends batch inserts to LightGest, which handles existing UUIDs.
 func (c LightServeConfiguration) UploadSources(sources []SourceUpload) {
-	c.UploadSourcesWithReader(sources, ReaderConfiguration{})
-}
-
-// UploadSourcesWithReader uses the egress API to check source conflicts when configured.
-func (c LightServeConfiguration) UploadSourcesWithReader(sources []SourceUpload, reader ReaderConfiguration) {
-	writeHost := strings.TrimRight(c.host, "/")
-	readHost := strings.TrimRight(reader.host, "/")
-	url := writeHost + "/sources/batch"
-	client := c.GetClient()
-	defer client.CloseIdleConnections()
 	if c.batch_size <= 0 {
 		log.Panic("Source upload batch size must be positive")
 	}
+	url := strings.TrimRight(c.host, "/") + "/sources/batch"
+	client := c.GetClient()
+	defer client.CloseIdleConnections()
 
 	for batch := range slices.Chunk(sources, c.batch_size) {
-		json_content, err := json.Marshal(batch)
-
+		body, err := json.Marshal(batch)
 		if err != nil {
-			log.Panic("Could not marshal source batch to JSON")
+			log.Panicf("encoding source batch: %v", err)
 		}
 
-		request, err := http.NewRequest(
-			http.MethodPut,
-			url,
-			bytes.NewBuffer(json_content),
-		)
-
+		request, err := http.NewRequest(http.MethodPut, url, bytes.NewReader(body))
 		if err != nil {
-			log.Panic("Error creating HTTP request")
+			log.Panicf("creating source batch request: %v", err)
 		}
 
-		res, err := client.Do(request)
-
+		response, err := client.Do(request)
 		if err != nil {
-			log.Panic(err)
+			log.Panicf("registering sources: %v", err)
 		}
-		res.Body.Close()
-		if res.StatusCode == http.StatusConflict {
-			// Successive maps may contain both known and new source UUIDs.
-			records := make(map[uuid.UUID]SourceUpload)
-			if readHost == "" {
-				known, err := client.Get(writeHost + "/sources/")
-				if err != nil {
-					log.Panic(err)
-				}
-				var registered []SourceUpload
-				decoder := json.NewDecoder(known.Body)
-				decoder.UseNumber()
-				err = decoder.Decode(&registered)
-				known.Body.Close()
-				if known.StatusCode != http.StatusOK || err != nil {
-					log.Panicf("listing catalog sources: %s (%v)", known.Status, err)
-				}
-				for _, source := range registered {
-					records[source.SourceID] = source
-				}
-			} else {
-				readClient := reader.GetClient()
-				for _, source := range batch {
-					known, err := readClient.Get(readHost + "/sources/" + source.SourceID.String())
-					if err != nil {
-						log.Panicf("checking existing source %s: %v", source.SourceID, err)
-					}
-					if known.StatusCode == http.StatusNotFound {
-						known.Body.Close()
-						continue
-					}
-					if known.StatusCode != http.StatusOK {
-						err := HTTPStatusError(known)
-						known.Body.Close()
-						log.Panicf("checking existing source %s: %v", source.SourceID, err)
-					}
-					var stored SourceUpload
-					decoder := json.NewDecoder(known.Body)
-					decoder.UseNumber()
-					err = decoder.Decode(&stored)
-					known.Body.Close()
-					if err != nil {
-						log.Panicf("decoding existing source %s: %v", source.SourceID, err)
-					}
-					if stored.SourceID != source.SourceID {
-						log.Panicf("remote source identity differs for %s", source.SourceID)
-					}
-					records[stored.SourceID] = stored
-				}
-				readClient.CloseIdleConnections()
-			}
-			var missing []SourceUpload
-			for _, source := range batch {
-				stored, found := records[source.SourceID]
-				if !found {
-					missing = append(missing, source)
-					continue
-				}
-				if source.mapReference && source.Status == nil {
-					log.Printf("Map measurements reference existing source %s. Keeping its stored catalog fields.", source.SourceID)
-					continue
-				}
-				if !bytes.Equal(source.CanonicalJSON(), stored.CanonicalJSON()) {
-					log.Panicf("source %s already exists with different source data: %s", source.SourceID, res.Status)
-				}
-			}
-			if len(missing) < len(batch) {
-				c.UploadSourcesWithReader(missing, reader)
-				continue
-			}
+		if response.StatusCode != http.StatusOK {
+			err := HTTPStatusError(response)
+			response.Body.Close()
+			log.Panicf("registering sources: %v", err)
 		}
-		if res.StatusCode != http.StatusOK {
-			log.Panicf("registering sources: %s", res.Status)
+		_, err = io.Copy(io.Discard, response.Body)
+		response.Body.Close()
+		if err != nil {
+			log.Panicf("reading source batch response: %v", err)
 		}
 	}
 }

@@ -41,11 +41,8 @@ func main() {
 		return
 	}
 	config := lc.ReadLightserveConfigFromEnvironment()
-	var reader lc.ReaderConfiguration
-	if *mapManifest != "" || *resume {
-		reader = lc.ReadReaderConfigurationFromEnvironment()
-	}
 	if *mapManifest != "" {
+		reader := lc.ReadReaderConfigurationFromEnvironment()
 		if err := config.UploadMapManifest(*mapManifest, reader); err != nil {
 			log.Fatal(err)
 		}
@@ -97,6 +94,6 @@ func main() {
 			log.Println(err)
 		}
 	}
-	config.UploadSourcesWithReader(lc.SourcesForUpload(sources, measurements), reader)
+	config.UploadSources(lc.SourcesForUpload(sources, measurements))
 	config.UploadObservationBatches(measurements, cutouts, *resume)
 }

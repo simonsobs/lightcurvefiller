@@ -212,12 +212,10 @@ or `candidate_extra` columns.
 For sources missing from that file,
 the reader takes the source UUID and position from its earliest measurement
 in the map. The reader sends all sources to `PUT /sources/batch` before
-uploading observations and reuses existing UUIDs across maps. Assignment
-and observation time travel with the observations. In a standalone source
-import, an existing UUID must match the entire stored record. Map measurements
-can reuse existing catalog UUIDs. If the map also supplies a review, the catalog
-data and review must match the stored record. A difference stops the upload with
-a conflict.
+uploading observations. With PostgreSQL configured to skip duplicate source
+UUIDs, a batch can include existing and new sources. Existing catalog records
+and reviews are preserved. Assignment and observation time travel with the
+observations.
 
 When a lightcurve file includes map provenance, the reader preserves `map_id`,
 `map_type`, `mapcat_catalog`, and `photometry_product`. Cutouts share the flux
@@ -245,8 +243,7 @@ go build -o lightcurvefiller-reader ./cmd/reader
 Configure the LightServe URL with `READER_HOST` and the LightGest URL with
 `LIGHTSERVE_HOST`. For static tokens, set `READER_USE_BEARER=yes` with
 `READER_BEARER_TOKEN` and `LIGHTSERVE_USE_BEARER=yes` with
-`LIGHTSERVE_BEARER_TOKEN`. The reader also uses the LightServe credentials to
-check conflicting source uploads. Set `READER_ALLOW_SELF_SIGNED=no` to verify
+`LIGHTSERVE_BEARER_TOKEN`. Set `READER_ALLOW_SELF_SIGNED=no` to verify
 the LightServe TLS certificate with your system trust store. [SOAuth setup](#soauth)
 
 The manifest is a JSON array of LightcurveDB `DepthOneMap` records with
